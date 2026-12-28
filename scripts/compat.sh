@@ -8,7 +8,7 @@
 # sha256sum [-c] [--quiet] [--status] [FILE...]
 # (newer versions of macOS have one by that name, BSD's, which checks no list: asked by what it does)
 if ! echo "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /dev/null" |
-	command sha256sum -c --quiet - > /dev/null 2>&1; then
+	command sha256sum -c --quiet > /dev/null 2>&1; then
 	sha256sum() { shasum -a 256 "$@"; }
 fi
 
