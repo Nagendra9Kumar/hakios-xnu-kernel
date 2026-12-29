@@ -102,6 +102,7 @@ $DYN -dynamiclib -install_name /darwin/lib/libdarwin-tweaks.dylib -framework Cor
 # ... and a tweak to check that path with (components/tweaks/tweak_test.c: Settings, hooked through ElleKit)
 $DYN -dynamiclib -install_name /var/jb/usr/lib/TweakInject/darwin-tweaktest.dylib -lobjc -o "$O/darwin-tweaktest.dylib" "$RN/../components/tweaks/tweak_test.c"
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-console.dylib -o "$O/libdarwin-console.dylib" "$RN/userland/console_log.c"
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-quiet.dylib -o "$O/libdarwin-quiet.dylib" "$RN/userland/quiet_log.c"
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-poster.dylib -framework CoreFoundation -lobjc -o "$O/libdarwin-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
 # (WALLPAPER_PNG=FILE: that picture built into it, shown over the poster: inject_wallpaper.m's own_picture)
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc \

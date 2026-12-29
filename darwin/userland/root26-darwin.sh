@@ -232,13 +232,20 @@ printf 'd\t1777\t0\t0\t/private/var/db/darwin-metal-cache\n' >> "$T/etc/var.skel
 # (libdarwin-mad: mobileactivationd answers "Activated" (components/apple-id/src/inject_mad.c), so neither SpringBoard
 # nor Setup asks for Apple's activation server, which this phone cannot pass; libdarwin-setup: Setup without its Wi-Fi
 # pane while the phone has no Wi-Fi, darwin/userland/inject_setup.c)
-cat > "$T/etc/inject.conf" <<'CONF'
+# CONSOLE_LOG="NAME ..." goes first so stderr reaches /dev/console before other constructors run.
+: > "$T/etc/inject.conf"
+if [ -n "${CONSOLE_LOG:-}" ]; then
+	echo "/darwin/lib/libdarwin-console.dylib $CONSOLE_LOG" >> "$T/etc/inject.conf"
+fi
+if [ -n "${QUIET_LOG:-}" ]; then
+	echo "/darwin/lib/libdarwin-quiet.dylib $QUIET_LOG" >> "$T/etc/inject.conf"
+fi
+cat >> "$T/etc/inject.conf" <<'CONF'
 /darwin/lib/libdarwin.dylib backboardd containermanagerd containermanagerd_system
 /darwin/lib/libdarwin-sb.dylib SpringBoard
 /darwin/lib/libdarwin-statusbar.dylib @apps
 /darwin/lib/libdarwin-tweaks.dylib Preferences
 /darwin/lib/libdarwin-app.dylib Sileo
-/darwin/lib/libdarwin-mad.dylib mobileactivationd
 /darwin/lib/libdarwin-setup.dylib Setup
 CONF
 # (libdarwin-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
@@ -589,11 +596,7 @@ if [ -n "${SETTINGS_NUDE:-}" ]; then
 fi
 # chronod's CoreDuet store cannot create its missing parent directories in the fresh RAM /var.
 printf 'd\t755\t501\t501\t/private/var/mobile/Library/CoreDuet\nd\t755\t501\t501\t/private/var/mobile/Library/CoreDuet/Knowledge\n' >> $T/etc/var.skel
-# CONSOLE_LOG="NAME ...": these programs get libdarwin-console.dylib (standard error on the console; with
-# boot-arg exec_env=NAME,...:OS_ACTIVITY_DT_MODE=1 their os_log as well)
-if [ -n "${CONSOLE_LOG:-}" ]; then
-	echo "/darwin/lib/libdarwin-console.dylib $CONSOLE_LOG" >> $T/etc/inject.conf
-fi
+# (CONSOLE_LOG and QUIET_LOG are placed at the top of etc/inject.conf above so constructors see them first.)
 # PRIVATE_LOG=1: os_log's private arguments shown (com.apple.system.logging's Enable-Private-Data): what "<private>" hides,
 # for a diagnostic image only
 if [ -n "${PRIVATE_LOG:-}" ]; then

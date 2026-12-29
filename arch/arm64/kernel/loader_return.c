@@ -221,10 +221,24 @@ loader_jump(uint64_t reason, uint64_t code)
 }
 
 extern char *debug_buf_base, *debug_buf_ptr;
+extern void vcputc(char);
+
+static void
+loader_vcputs(const char *s, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (s[i] == '\n') {
+			vcputc('\r');
+		}
+		vcputc(s[i]);
+	}
+}
 
 void
 loader_return(void)
 {
+	uint32_t halt_on_return = 0;
+
 	darwin_ufs_close();             /* no read of the storage in flight from here on */
 #if defined(GENERIC_PSCI_SMP)
 	/*
@@ -261,6 +275,24 @@ loader_return(void)
 		loader_log_puts("\n--- panic buffer ---\n");
 		for (const char *c = debug_buf_base; c < debug_buf_ptr; c++) {
 			loader_log_putc(*c);
+		}
+	}
+	if (PE_parse_boot_argn("halt_on_return", &halt_on_return, sizeof(halt_on_return)) &&
+	    halt_on_return != 0) {
+		static const char hdr[] = "\n--- panic buffer ---\n";
+		static const char ftr[] = "\n=== HALTED (VolDown+Power for fastboot) ===\n";
+
+		if (debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
+		    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
+			size_t len = (size_t)(debug_buf_ptr - debug_buf_base);
+			const char *start = len > 2048 ? debug_buf_ptr - 2048 : debug_buf_base;
+
+			loader_vcputs(hdr, sizeof(hdr) - 1);
+			loader_vcputs(start, (size_t)(debug_buf_ptr - start));
+		}
+		loader_vcputs(ftr, sizeof(ftr) - 1);
+		for (;;) {
+			__asm__ volatile ("wfi");
 		}
 	}
 	loader_jump(0, 0);

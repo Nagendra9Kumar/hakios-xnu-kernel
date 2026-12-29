@@ -102,6 +102,8 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
  * frames took over 16.7 ms, the copy's memory traffic beside the GPU's. Off by default.
  */
 static TUNABLE(uint32_t, gDoubleBuffer, "fb_double", 0);
+/* Diagnostic: keep text console visible over graphics swaps to see SpringBoard/swap logs after the Apple logo. */
+static TUNABLE(uint32_t, gKeepConsole, "fb_keep_console", 0);
 /*
  * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
@@ -358,16 +360,17 @@ static void
 toPanel(uint8_t * to, const uint8_t * from, size_t bytes)
 {
 	uint32_t dim = darwin_backlight_dim();
-
-	if (dim >= 256) {
-		memcpy(to, from, bytes);
-		return;
-	}
 	volatile uint32_t * out = (volatile uint32_t *) to;
 	const uint32_t * in = (const uint32_t *) from;
 
+	if (dim >= 256) {
+		for (size_t i = 0, n = bytes / 4; i < n; i++) {
+			out[i] = in[i] | 0xff000000u;
+		}
+		return;
+	}
 	for (size_t i = 0, n = bytes / 4; i < n; i++) {
-		out[i] = dimPixel(in[i], dim);
+		out[i] = dimPixel(in[i], dim) | 0xff000000u;
 	}
 }
 
@@ -1396,6 +1399,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t px0 = job->px0, py0 = job->py0, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 	bool timely = scanWaitRows(y0 > 0 ? y0 : 0, y1, job->target);
+	const uint32_t opaque = fBackBuffer ? 0u : 0xff000000u;
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -1407,15 +1411,21 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		to = (uint32_t *) ((fBackBuffer ? fBackBuffer : fBase) + (size_t) y * fRowBytes);
 		if (job->unscaled) {
 			/* not scaled at all */
-			if (job->over) {
-				const uint32_t * row = (const uint32_t *) (pixels + (size_t) (sy + y - py0) * stride) + sx;
+			const uint32_t * row = (const uint32_t *) (pixels + (size_t) (sy + y - py0) * stride) + sx;
 
+			if (job->over) {
 				for (int32_t x = 0; x < sw; x++) {
-					to[px0 + x] = over(row[x], to[px0 + x]);
+					to[px0 + x] = over(row[x], to[px0 + x]) | opaque;
 				}
 				continue;
 			}
-			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
+			if (opaque != 0) {
+				for (int32_t x = 0; x < sw; x++) {
+					to[px0 + x] = row[x] | opaque;
+				}
+			} else {
+				memcpy(to + px0, row, (size_t) sw * 4);
+			}
 			continue;
 		}
 		if (filter) {
@@ -1464,15 +1474,15 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				uint32_t c = column[i], w = weights[i], a = from[c];
 				uint32_t value = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
 
-				out[i] = job->over ? over(value, out[i]) : value;
+				out[i] = (job->over ? over(value, out[i]) : value) | opaque;
 			}
 		} else if (job->over) {
 			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = over(from[fColumn[x]], to[x]);
+				to[x] = over(from[fColumn[x]], to[x]) | opaque;
 			}
 		} else {
 			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
+				to[x] = from[fColumn[x]] | opaque;
 			}
 		}
 	}
@@ -2432,8 +2442,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			if (!fGraphics) {
 				/* the first picture: the kernel's text console must stop drawing over it */
 				fGraphics = true;
-				PE_initialize_console(NULL, kPEGraphicsMode);
-				PE_initialize_console(NULL, kPEReleaseScreen);
+				if (!gKeepConsole) {
+					PE_initialize_console(NULL, kPEGraphicsMode);
+					PE_initialize_console(NULL, kPEReleaseScreen);
+				} else {
+					printf("MiniIOMobileFramebuffer: first graphics swap (keeping console visible)\n");
+				}
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
 			drawLayer(s, src, dst);

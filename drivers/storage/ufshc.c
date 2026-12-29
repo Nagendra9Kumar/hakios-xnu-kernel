@@ -111,7 +111,23 @@
 #define IS_UCCS             (1u << 10)
 #define IS_FATAL            ((1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17))  /* UE, DFES, UTPES, HCFES, SBFES */
 #define IE_ENABLE_MASK      (IS_UTRCS | IS_FATAL)
+#define UIC_DME_GET         0x01u
+#define UIC_DME_SET         0x02u
 #define UIC_DME_LINKSTARTUP 0x16u
+#define UPIU_NOP_OUT        0x00u
+#define UPIU_NOP_IN         0x20u
+#define UPIU_QUERY_REQ      0x16u
+#define UPIU_QUERY_RSP      0x36u
+#define UFSHC_MTK_XOUFS_CTRL    0x140u
+#define UFSHC_MTK_REFCLK_CTRL   0x144u
+#define UFSHC_MTK_MMIO_OPT_0    0x160u
+#define UFSHC_MTK_IP_VER        0x2240u
+#define MTK_HCPMID_VENDOR       0x0426u
+#define MTK_SIP_UFS_CONTROL     0xC2000276ULL
+#define UFS_MTK_SIP_DEVICE_RESET (1ULL << 1)
+#define MTK_VS_SAVEPOWERCONTROL     0xD0A6u
+#define MTK_VS_UNIPROPOWERDOWNCONTROL 0xD0A8u
+#define MTK_PA_LOCAL_TX_LCC_ENABLE  0x155Eu
 #define GIC_SPI_FIRST       32u
 
 /* the request descriptor's first word: command type, data direction, interrupt bit */
@@ -1847,6 +1863,199 @@ hc_wait_reg(uint32_t reg, uint32_t mask, uint32_t want, uint32_t timeout_us)
 	return true;
 }
 
+static uint64_t
+hc_mtk_smc(uint64_t cmd, uint64_t v1)
+{
+	register uint64_t x0 __asm__("x0") = MTK_SIP_UFS_CONTROL;
+	register uint64_t x1 __asm__("x1") = cmd;
+	register uint64_t x2 __asm__("x2") = v1;
+	register uint64_t x3 __asm__("x3") = 0;
+	register uint64_t x4 __asm__("x4") = 0;
+	register uint64_t x5 __asm__("x5") = 0;
+	register uint64_t x6 __asm__("x6") = 0;
+	register uint64_t x7 __asm__("x7") = 0;
+
+	__asm__ volatile("smc #0"
+	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+	    :
+	    : "memory");
+	return x0;
+}
+
+static int
+hc_uic_dme_set(uint16_t attr, uint32_t val)
+{
+	uint32_t status;
+
+	hc_write(UFSHC_IS, IS_UCCS);
+	hc_write(UFSHC_UICCMDARG1, (uint32_t)attr << 16);
+	hc_write(UFSHC_UICCMDARG2, 0);
+	hc_write(UFSHC_UICCMDARG3, val);
+	hc_write(UFSHC_UICCMD, UIC_DME_SET);
+	if (!hc_wait_reg(UFSHC_IS, IS_UCCS, IS_UCCS, 100000)) {
+		return ETIMEDOUT;
+	}
+	hc_write(UFSHC_IS, IS_UCCS);
+	status = hc_read(UFSHC_UICCMDARG2) & 0xff;
+	return status == 0 ? 0 : EIO;
+}
+
+static int
+hc_uic_dme_get(uint16_t attr, uint32_t *val)
+{
+	uint32_t status;
+
+	hc_write(UFSHC_IS, IS_UCCS);
+	hc_write(UFSHC_UICCMDARG1, (uint32_t)attr << 16);
+	hc_write(UFSHC_UICCMDARG2, 0);
+	hc_write(UFSHC_UICCMDARG3, 0);
+	hc_write(UFSHC_UICCMD, UIC_DME_GET);
+	if (!hc_wait_reg(UFSHC_IS, IS_UCCS, IS_UCCS, 100000)) {
+		return ETIMEDOUT;
+	}
+	hc_write(UFSHC_IS, IS_UCCS);
+	status = hc_read(UFSHC_UICCMDARG2) & 0xff;
+	if (status != 0) {
+		return EIO;
+	}
+	*val = hc_read(UFSHC_UICCMDARG3);
+	return 0;
+}
+
+/* Strictly scoped slot-0 device command helper for MediaTek cold-init only (before poller / hc_usable). */
+static int
+hc_slot0_devcmd(const uint8_t upiu[32], uint8_t want_rsp_type, uint8_t rsp_out[32])
+{
+	struct hc_slot *s = &hc_slots[0];
+	volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
+	uint64_t started;
+	uint32_t ocs;
+
+	hc_put(s->ucd, upiu, 32);
+	for (uint32_t i = 8; i < UCD_PRDT / 4; i++) {
+		s->ucd[i] = 0;
+	}
+	s->utrd[0] = UTRD_CT_UFS | UTRD_DD_NONE;
+	s->utrd[1] = 0;
+	s->utrd[2] = OCS_INVALID;
+	s->utrd[3] = 0;
+	s->utrd[4] = (uint32_t)s->ucd_pa;
+	s->utrd[5] = (uint32_t)(s->ucd_pa >> 32);
+	s->utrd[6] = ((UCD_RESPONSE / 4) << 16) | (UCD_RESPONSE / 4);
+	s->utrd[7] = (UCD_PRDT / 4) << 16;
+	darwin_barrier();
+
+	hc_write(UFSHC_UTRLDBR, 1u);
+	started = mach_absolute_time();
+	while (hc_read(UFSHC_UTRLDBR) & 1u) {
+		if (hc_us_since(started) > 500000ULL) {
+			hc_write(UFSHC_UTRLCLR, ~1u);
+			return ETIMEDOUT;
+		}
+		__builtin_arm_yield();
+	}
+	darwin_barrier();
+	ocs = s->utrd[2] & 0xff;
+	for (uint32_t i = 0; i < 32; i++) {
+		rsp_out[i] = r[i];
+	}
+	if (ocs != OCS_SUCCESS || (rsp_out[0] & 0x3f) != want_rsp_type || rsp_out[6] != 0) {
+		return EIO;
+	}
+	return 0;
+}
+
+static int
+hc_mtk_nop_out(void)
+{
+	uint8_t upiu[32] = { 0 };
+	uint8_t rsp[32] = { 0 };
+	int err = EIO;
+
+	upiu[0] = UPIU_NOP_OUT;
+	for (int try = 0; try < 5; try++) {
+		err = hc_slot0_devcmd(upiu, UPIU_NOP_IN, rsp);
+		if (err == 0) {
+			hc_say("ufs: mtk: NOP OUT -> NOP IN ok (try %d)\n", try + 1);
+			return 0;
+		}
+		delay(2000);
+	}
+	hc_say("ufs: mtk: NOP OUT failed (%d, rsp=%02x/%02x)\n", err, rsp[0], rsp[6]);
+	return err;
+}
+
+static int
+hc_mtk_fdevice_init(void)
+{
+	uint8_t set_upiu[32] = { 0 };
+	uint8_t read_upiu[32] = { 0 };
+	uint8_t rsp[32] = { 0 };
+	int err;
+
+	/* Hardcoded Query SET_FLAG(fDeviceInit = 0x01) */
+	set_upiu[0] = UPIU_QUERY_REQ;
+	set_upiu[5] = 0x81u; /* Standard Write Request */
+	set_upiu[12] = 0x06u; /* SET_FLAG */
+	set_upiu[13] = 0x01u; /* fDeviceInit */
+	err = hc_slot0_devcmd(set_upiu, UPIU_QUERY_RSP, rsp);
+	if (err != 0) {
+		hc_say("ufs: mtk: fDeviceInit SET_FLAG failed (%d, rsp=%02x/%02x)\n", err, rsp[0], rsp[6]);
+		return err;
+	}
+
+	/* Hardcoded Query READ_FLAG(fDeviceInit = 0x01) */
+	read_upiu[0] = UPIU_QUERY_REQ;
+	read_upiu[5] = 0x01u; /* Standard Read Request */
+	read_upiu[12] = 0x05u; /* READ_FLAG */
+	read_upiu[13] = 0x01u; /* fDeviceInit */
+	for (int poll = 0; poll < 250; poll++) {
+		bzero(rsp, sizeof(rsp));
+		err = hc_slot0_devcmd(read_upiu, UPIU_QUERY_RSP, rsp);
+		if (err != 0) {
+			hc_say("ufs: mtk: fDeviceInit READ_FLAG failed (%d at poll %d)\n", err, poll);
+			return err;
+		}
+		if ((rsp[23] & 1u) == 0) {
+			hc_say("ufs: mtk: fDeviceInit ok in %d polls (%d ms)\n", poll, poll * 2);
+			return 0;
+		}
+		delay(2000);
+	}
+	hc_say("ufs: mtk: fDeviceInit timed out (flag still set)\n");
+	return ETIMEDOUT;
+}
+
+static int
+hc_mtk_read_dev_desc(void)
+{
+	uint8_t upiu[32] = { 0 };
+	uint8_t rsp[32] = { 0 };
+	uint8_t d[0x59] = { 0 };
+	volatile const uint8_t *desc = (volatile const uint8_t *)hc_slots[0].ucd + UCD_RESPONSE + 32;
+	int err;
+
+	/* Hardcoded Query READ_DESC(DEVICE = 0x00, length = 0x59) */
+	upiu[0] = UPIU_QUERY_REQ;
+	upiu[5] = 0x01u; /* Standard Read Request */
+	upiu[12] = 0x01u; /* READ_DESC */
+	upiu[13] = 0x00u; /* DEVICE descriptor */
+	upiu[18] = 0x00u;
+	upiu[19] = 0x59u;
+	err = hc_slot0_devcmd(upiu, UPIU_QUERY_RSP, rsp);
+	if (err != 0) {
+		hc_say("ufs: mtk: READ_DESC(DEVICE) failed (%d, rsp=%02x/%02x)\n", err, rsp[0], rsp[6]);
+		return err;
+	}
+	for (uint32_t i = 0; i < sizeof(d); i++) {
+		d[i] = desc[i];
+	}
+	hc_say("ufs: mtk: dev desc: len=0x%02x spec=0x%04x mfg=0x%04x luns=0x%02x wlu=0x%02x boot=0x%02x initPM=0x%02x\n",
+	    d[0], ((uint32_t)d[16] << 8) | d[17], ((uint32_t)d[24] << 8) | d[25],
+	    d[6], d[7], d[8], d[11]);
+	return 0;
+}
+
 static int
 hc_uic_linkstartup(void)
 {
@@ -1889,7 +2098,9 @@ hc_scsi_cmd(uint8_t lun, const struct hc_cmd *c, uint32_t dma_bytes, uint8_t *ou
 		bzero(s->data, dma_bytes);
 		FlushPoC_DcacheRegion((vm_offset_t)s->data, dma_bytes);
 	}
-	e = hc_place(s, c, dma_bytes);
+	struct hc_cmd cmd = *c;
+	cmd.upiu[3] = (uint8_t)s->number;
+	e = hc_place(s, &cmd, dma_bytes);
 	if (e == 0) {
 		e = hc_ring(s);
 	}
@@ -1910,10 +2121,26 @@ hc_scsi_cmd(uint8_t lun, const struct hc_cmd *c, uint32_t dma_bytes, uint8_t *ou
 	darwin_barrier();
 	ocs = s->utrd[2] & 0xff;
 	r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
-	if (ocs != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[3] != s->number || r[6] != 0) {
-		hc_say("ufs: standalone: LUN %u op %02x: OCS %x resp %02x/%02x\n", lun, c->upiu[16], ocs, r[0], r[6]);
+	if (ocs != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[3] != s->number) {
+		hc_say("ufs: standalone: LUN %u op %02x: OCS %x resp %02x/%02x st %02x tag %u/%u dlen %02x%02x\n",
+		    lun, cmd.upiu[16], ocs, r[0], r[6], r[7], r[3], s->number, r[10], r[11]);
 		hc_give(s);
 		return EIO;
+	}
+	if (r[6] != 0) {
+		if (r[7] == 0x02) {
+			uint8_t sk = r[34 + 2] & 0x0f;
+			uint8_t asc = r[34 + 12];
+			uint8_t ascq = r[34 + 13];
+
+			hc_say("ufs: standalone: LUN %u op %02x: resp %02x/%02x st=%02x sk=%02x asc=%02x/%02x\n",
+			    lun, cmd.upiu[16], r[0], r[6], r[7], sk, asc, ascq);
+		} else {
+			hc_say("ufs: standalone: LUN %u op %02x: OCS %x resp %02x/%02x st %02x tag %u/%u dlen %02x%02x\n",
+			    lun, cmd.upiu[16], ocs, r[0], r[6], r[7], r[3], s->number, r[10], r[11]);
+			hc_give(s);
+			return EIO;
+		}
 	}
 	if (scsi_status != NULL) {
 		*scsi_status = r[7];
@@ -1960,7 +2187,7 @@ ufshc_probe_lun(uint8_t lun, struct ufshc_lun_info *info)
 		return ENXIO;
 	}
 	/* Step 1: TEST UNIT READY with UNIT ATTENTION / NOT READY handling and REQUEST SENSE. */
-	for (int attempt = 0; attempt < 5; attempt++) {
+	for (int attempt = 0; attempt < 10; attempt++) {
 		hc_make_tur(&c, lun, 1);
 		e = hc_scsi_cmd(lun, &c, 0, NULL, 0, &status, &skey);
 		if (e == 0) {
@@ -1972,11 +2199,14 @@ ufshc_probe_lun(uint8_t lun, struct ufshc_lun_info *info)
 				(void)hc_scsi_cmd(lun, &c, 4096, buf, 18, NULL, NULL);
 				skey = buf[2] & 0x0f;
 			}
-			if (skey == 0x06 || skey == 0x02 || skey == 0x00) {
-				continue;
-			}
 			if (skey == 0x05) {
 				return ENODEV;  /* ILLEGAL REQUEST / invalid LUN */
+			}
+			if (skey == 0x06 || skey == 0x02 || skey == 0x00) {
+				if (skey == 0x02 || skey == 0x06) {
+					delay(10000);
+				}
+				continue;
 			}
 		}
 		return e;
@@ -2026,10 +2256,11 @@ ufshc_probe_lun(uint8_t lun, struct ufshc_lun_info *info)
 bool
 ufshc_init_standalone(uint64_t phys_addr, uint32_t spi_irq)
 {
-	uint32_t cap, ver, hce, hcs, slots = 31, poll = 0;
+	uint32_t cap, ver, hcpmid, hce, hcs, slots = 31, poll = 0;
 	uint32_t ucd_stride, tm_off, ucd_off, total_bytes;
 	vm_offset_t dma_va = 0, area;
 	uint64_t dma_pa;
+	bool is_mtk = false, did_cold_init = false;
 
 	if (!hc_whitelist_selftest()) {
 		return false;
@@ -2057,7 +2288,9 @@ ufshc_init_standalone(uint64_t phys_addr, uint32_t spi_irq)
 	hc = ml_io_map((vm_offset_t)phys_addr, UFSHC_SIZE);
 	ver = hc_read(UFSHC_VER);
 	cap = hc_read(UFSHC_CAP);
-	if (ver < 0x200 || ver >= 0x400 || CAP_NUTRS(cap) < SLOTS || (cap & CAP_64AS) == 0) {
+	hcpmid = hc_read(UFSHC_HCPMID);
+	is_mtk = (hcpmid & 0xffffu) == MTK_HCPMID_VENDOR;
+	if (ver < 0x200 || ver > 0x400 || CAP_NUTRS(cap) < SLOTS || (cap & CAP_64AS) == 0) {
 		hc_say("ufs: standalone: unsupported controller at %llx (VER %08x CAP %08x)\n", phys_addr, ver, cap);
 		return false;
 	}
@@ -2067,9 +2300,26 @@ ufshc_init_standalone(uint64_t phys_addr, uint32_t spi_irq)
 	if ((hce & 1) == 0 || (hcs & HCS_DP) == 0) {
 		int link_err = ETIMEDOUT;
 
+		did_cold_init = true;
 		if (hce & 1) {
 			hc_write(UFSHC_HCE, 0);
 			(void)hc_wait_reg(UFSHC_HCE, 1, 0, 100000);
+		}
+		if (is_mtk) {
+			uint32_t refclk = hc_read(UFSHC_MTK_REFCLK_CTRL);
+			uint32_t ip_ver = hc_read(UFSHC_MTK_IP_VER);
+			uint64_t r0, r1;
+
+			hc_say("ufs: mtk: HCPMID=%08x MTK_REFCLK=%08x MTK_IP_VER=%08x\n", hcpmid, refclk, ip_ver);
+			r0 = hc_mtk_smc(UFS_MTK_SIP_DEVICE_RESET, 0);
+			delay(20);
+			r1 = hc_mtk_smc(UFS_MTK_SIP_DEVICE_RESET, 1);
+			delay(15000);
+			hc_say("ufs: mtk: pre-HCE device reset SMC r0=%llu r1=%llu\n", r0, r1);
+			hc_write(UFSHC_MTK_XOUFS_CTRL, hc_read(UFSHC_MTK_XOUFS_CTRL) | 0x80u);
+			if (ip_ver >= 0x10450000u && ip_ver != 0xffffffffu) {
+				hc_write(UFSHC_MTK_MMIO_OPT_0, (hc_read(UFSHC_MTK_MMIO_OPT_0) & ~(0x7fffu << 8)) | 0x453000u);
+			}
 		}
 		hc_write(UFSHC_HCE, 1);
 		if (!hc_wait_reg(UFSHC_HCE, 1, 1, 100000) || !hc_wait_reg(UFSHC_HCS, HCS_UCRDY, HCS_UCRDY, 100000)) {
@@ -2077,10 +2327,23 @@ ufshc_init_standalone(uint64_t phys_addr, uint32_t spi_irq)
 			    hc_read(UFSHC_HCE), hc_read(UFSHC_HCS));
 			return false;
 		}
+		if (is_mtk) {
+			uint32_t spc = 0;
+			int e_lpm = hc_uic_dme_set(MTK_VS_UNIPROPOWERDOWNCONTROL, 0);
+			int e_lcc = hc_uic_dme_set(MTK_PA_LOCAL_TX_LCC_ENABLE, 0);
+			int e_spc = hc_uic_dme_get(MTK_VS_SAVEPOWERCONTROL, &spc);
+
+			if (e_spc == 0) {
+				e_spc = hc_uic_dme_set(MTK_VS_SAVEPOWERCONTROL, spc & ~(1u << 6));
+			}
+			hc_say("ufs: mtk: pre-link: lpm=%d lcc=%d spc=%d (val=%08x)\n", e_lpm, e_lcc, e_spc, spc);
+		}
 		hc_write(UFSHC_IS, hc_read(UFSHC_IS));
 		for (int try = 0; try < 3; try++) {
 			link_err = hc_uic_linkstartup();
 			if (link_err == 0) {
+				hc_say("ufs: standalone: DME_LINKSTARTUP ok on try %d (HCS %08x)\n",
+				    try + 1, hc_read(UFSHC_HCS));
 				break;
 			}
 		}
@@ -2162,6 +2425,15 @@ ufshc_init_standalone(uint64_t phys_addr, uint32_t spi_irq)
 		hc_say("ufs: standalone: transfer list failed to start (HCS %08x RSR %08x)\n",
 		    hc_read(UFSHC_HCS), hc_read(UFSHC_UTRLRSR));
 		return false;
+	}
+	if (is_mtk && did_cold_init) {
+		struct hc_cmd tur;
+
+		(void)hc_mtk_nop_out();
+		(void)hc_mtk_fdevice_init();
+		(void)hc_mtk_read_dev_desc();
+		hc_make_tur(&tur, 0, 0);
+		(void)hc_place(&hc_slots[0], &tur, 0);
 	}
 
 	if (spi_irq != 0 && poll == 0) {
