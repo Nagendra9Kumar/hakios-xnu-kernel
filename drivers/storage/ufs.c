@@ -2320,6 +2320,29 @@ ufs_init_standalone(uint64_t hc_pa, uint32_t hc_irq)
 	}
 	ufshc_set_luns(luns_mask);
 	ufs_native_luns = lun_count;
+	{
+		uint32_t super_darwin = 0;
+
+		PE_parse_boot_argn("ufs_super_darwin", &super_darwin, sizeof(super_darwin));
+		if (super_darwin != 0) {
+			uint32_t sp = ufs_entry("super");
+
+			if (sp < ufs_parts && ufs_lun[sp] < 8 && ufs_parts_tbl[sp].block_size == 4096U) {
+				uint64_t off_sys = (7680ULL << 20) / 4096U;
+				uint64_t len_sys = (4544ULL << 20) / 4096U;
+				uint64_t off_root = (12224ULL << 20) / 4096U;
+				uint64_t len_root = (64ULL << 20) / 4096U;
+
+				if (off_root + len_root <= ufs_parts_tbl[sp].blocks) {
+					(void)ufs_add_part("darwin", 4096U, len_sys,
+					    ufs_parts_tbl[sp].start_lba + off_sys, ufs_parts_tbl[sp].lun, 0);
+					(void)ufs_add_part("darwin_root", 4096U, len_root,
+					    ufs_parts_tbl[sp].start_lba + off_root, ufs_parts_tbl[sp].lun, 0);
+					printf("ufs: standalone: read-only super tail slices /dev/ufs_darwin (7680..12224 MiB) and /dev/ufs_darwin_root (12224..12288 MiB)\n");
+				}
+			}
+		}
+	}
 	made = ufs_publish_nodes();
 	if (!ufs_ready) {
 		return false;

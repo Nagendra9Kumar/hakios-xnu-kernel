@@ -282,6 +282,21 @@ diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
  #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
  
  	*commpage_bits |= bits;
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -516,6 +516,11 @@ do_cacheid(void)
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_dsize;
+ 	}
+ 
++#if defined(BCM2837)
++	/* Force VA-only cache ops (avoid set/way traps under GenieZone EL2). */
++	cpuid_cache_info_p->c_bulksize_op = 0;
++#endif
++
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+ 		arm_cache_ccsidr_info.value = machine_read_ccsidr();
 diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
 --- a/osfmk/arm/machine_cpuid.c
 +++ b/osfmk/arm/machine_cpuid.c
@@ -457,6 +472,59 @@ diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
  	asm.h \
  	speculation.h \
  	static_if.h \
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -214,7 +214,7 @@ L_ipui_loop:
+ 	.globl EXT(clean_mmu_dcache)
+ LEXT(CleanPoC_Dcache)
+ 	ARM64_PROLOG
+-#if  defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) || defined(BCM2837)
+ 	dsb		sy
+ 	ret
+ 	/* "Fully Coherent." */
+@@ -234,7 +234,7 @@ LEXT(CleanPoC_Dcache)
+ 	.globl EXT(CleanPoU_Dcache)
+ LEXT(CleanPoU_Dcache)
+ 	ARM64_PROLOG
+-#if defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) || defined(BCM2837)
+ 	dsb sy
+ 	ret
+ 	/* "Fully Coherent." */
+@@ -364,7 +364,7 @@ LEXT(CleanPoC_DcacheRegion_Force)
+ 	.globl EXT(FlushPoC_Dcache)
+ LEXT(FlushPoC_Dcache)
+ 	ARM64_PROLOG
+-#if defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) || defined(BCM2837)
+ 	dsb sy
+ 	ret
+ 	/* "Fully Coherent." */
+@@ -384,8 +384,13 @@ LEXT(FlushPoC_Dcache)
+ 	.globl EXT(Flush_Dcache)
+ LEXT(Flush_Dcache)
+ 	ARM64_PROLOG
++#if defined(BCM2837)
++	dsb		sy
++	ret
++#else
+ 	mov x0, #6 // Maximum allowable caching level (0-based)
+ 	DCACHE_SET_WAY cisw 
++#endif
+ 
+ /*
+  * void FlushPoU_Dcache(void)
+@@ -397,7 +402,7 @@ LEXT(Flush_Dcache)
+ 	.globl EXT(FlushPoU_Dcache)
+ LEXT(FlushPoU_Dcache)
+ 	ARM64_PROLOG
+-#if defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) || defined(BCM2837)
+ 	dsb sy
+ 	ret
+ 	/* "Fully Coherent." */
 diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 --- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
 +++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
@@ -2088,6 +2156,30 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  
  /*
   * Generic Console (Front-End)
+@@ -1263,15 +1265,15 @@ static unsigned char vc_color_index_table[33] =
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2 };
+ 
+ static uint32_t vc_colors[8][4] = {
+-	{ 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000 },     /* black */
+-	{ 0x23232323, 0x7C007C00, 0x00FF0000, 0x3FF00000 },     /* red	*/
+-	{ 0xb9b9b9b9, 0x03e003e0, 0x0000FF00, 0x000FFC00 },     /* green */
+-	{ 0x05050505, 0x7FE07FE0, 0x00FFFF00, 0x3FFFFC00 },     /* yellow */
+-	{ 0xd2d2d2d2, 0x001f001f, 0x000000FF, 0x000003FF },     /* blue	 */
++	{ 0xFFFFFFFF, 0x00000000, 0xFF000000, 0x00000000 },     /* black */
++	{ 0x23232323, 0x7C007C00, 0xFFFF0000, 0x3FF00000 },     /* red	*/
++	{ 0xb9b9b9b9, 0x03e003e0, 0xFF00FF00, 0x000FFC00 },     /* green */
++	{ 0x05050505, 0x7FE07FE0, 0xFFFFFF00, 0x3FFFFC00 },     /* yellow */
++	{ 0xd2d2d2d2, 0x001f001f, 0xFF0000FF, 0x000003FF },     /* blue	 */
+ //	{ 0x80808080, 0x31933193, 0x00666699, 0x00000000 },	/* blue	 */
+-	{ 0x18181818, 0x7C1F7C1F, 0x00FF00FF, 0x3FF003FF },     /* magenta */
+-	{ 0xb4b4b4b4, 0x03FF03FF, 0x0000FFFF, 0x000FFFFF },     /* cyan	*/
+-	{ 0x00000000, 0x7FFF7FFF, 0x00FFFFFF, 0x3FFFFFFF }      /* white */
++	{ 0x18181818, 0x7C1F7C1F, 0xFFFF00FF, 0x3FF003FF },     /* magenta */
++	{ 0xb4b4b4b4, 0x03FF03FF, 0xFF00FFFF, 0x000FFFFF },     /* cyan	*/
++	{ 0x00000000, 0x7FFF7FFF, 0xFFFFFFFF, 0x3FFFFFFF }      /* white */
+ };
+ 
+ static uint32_t vc_color_fore = 0;
 @@ -1293,6 +1295,15 @@ static int vc_rendered_char_size = 0;
  #define REN_MAX_DEPTH   32
  static unsigned char vc_rendered_char[ISO_CHAR_HEIGHT * ((REN_MAX_DEPTH / 8) * ISO_CHAR_WIDTH)];
@@ -2113,7 +2205,20 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  	rowline = vinfo.v_rowscanbytes >> 2;
  	rowlongs = vinfo.v_rowbytes >> 2;
  
-@@ -1563,6 +1574,41 @@ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+@@ -1368,9 +1379,11 @@ vc_clear_screen(unsigned int xx, unsigned int yy, unsigned int scrreg_top,
+ 		break;
+ 	}
+ 
++	uint32_t bg = (vinfo.v_depth == 32) ? (vc_color_back | 0xFF000000U) : vc_color_back;
++
+ 	for (row = p; row < endp; row += rowlongs) {
+ 		for (col = 0; col < rowline; col++) {
+-			*(row + col) = vc_color_back;
++			*(row + col) = bg;
+ 		}
+ 	}
+ }
+@@ -1563,6 +1576,41 @@ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
  	if (attrs_previous) {
  		theCharPrevious = NULL;
  	}
@@ -2136,7 +2241,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 +				if ((attrs & ATTR_UNDER) && i == ISO_CHAR_HEIGHT - 1) {
 +					val = ~val;
 +				}
-+				row[x] = (vc_color_back & ~val) | (vc_color_fore & val);
++				row[x] = ((vc_color_back & ~val) | (vc_color_fore & val)) | 0xFF000000U;
 +				lastpixel = save;
 +			}
 +			for (unsigned int dy = 0; dy < vc_text_scale; dy++) {
@@ -2155,7 +2260,25 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  	where = (uint32_t*)(vinfo.v_baseaddr +
  	    (yy * ISO_CHAR_HEIGHT * vinfo.v_rowbytes) +
  	    (xx * ISO_CHAR_WIDTH * 4));
-@@ -1708,9 +1754,9 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
+@@ -1574,7 +1622,7 @@ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+ 			for (x = 0; x < 8; x++) {
+ 				uint32_t val = *theChar++;
+ 				if (theCharPrevious == NULL || val != *theCharPrevious++) {
+-					val = (vc_color_back & ~val) | (vc_color_fore & val);
++					val = ((vc_color_back & ~val) | (vc_color_fore & val)) | 0xFF000000U;
+ 					*store++ = val;
+ 				} else {
+ 					store++;
+@@ -1601,7 +1649,7 @@ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+ 					val = ~val;
+ 				}
+ 
+-				val = (vc_color_back & ~val) | (vc_color_fore & val);
++				val = ((vc_color_back & ~val) | (vc_color_fore & val)) | 0xFF000000U;
+ 				*store++ = val;
+ 				lastpixel = save;
+ 			}
+@@ -1708,9 +1756,9 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
  	}
  
  	where = (uint32_t*)(vinfo.v_baseaddr +
@@ -2168,16 +2291,18 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  		switch (vinfo.v_depth) {
  		case 8:
  			where[0] = ~where[0];
-@@ -1722,7 +1768,7 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
+@@ -1722,8 +1770,8 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
  			}
  			break;
  		case 32:
 -			for (col = 0; col < 8; col++) {
+-				where[col] = ~where[col];
 +			for (col = 0; col < (int)VC_CHAR_WIDTH; col++) {
- 				where[col] = ~where[col];
++				where[col] = (~where[col]) | 0xFF000000U;
  			}
  			break;
-@@ -1740,7 +1786,7 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ 		}
+@@ -1740,7 +1788,7 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
  		return;
  	}
  
@@ -2186,7 +2311,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  	rowline = vinfo.v_rowbytes >> 2;
  	rowscanline = vinfo.v_rowscanbytes >> 2;
  
-@@ -1751,7 +1797,7 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+@@ -1751,7 +1799,7 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
  	i = (scrreg_bottom - scrreg_top) - num;
  
  	while (i-- > 0) {
@@ -2195,7 +2320,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			/*
  			 * Only copy what is displayed
  			 */
-@@ -1774,7 +1820,7 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+@@ -1774,7 +1822,7 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
  		return;
  	}
  
@@ -2204,7 +2329,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  	rowline = vinfo.v_rowbytes >> 2;
  	rowscanline = vinfo.v_rowscanbytes >> 2;
  
-@@ -1784,7 +1830,7 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+@@ -1784,7 +1832,7 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
  	i = (scrreg_bottom - scrreg_top) - num;
  
  	while (i-- > 0) {
@@ -2213,7 +2338,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			/*
  			 * Only copy what is displayed
  			 */
-@@ -2779,11 +2825,57 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
+@@ -2779,11 +2827,57 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
  	simple_unlock(&vc_progress_lock);
  }
  
@@ -2273,7 +2398,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  	vinfo.v_rowscanbytes = ((vinfo.v_depth + 7) / 8) * vinfo.v_width;
  	vc_uiscale = vinfo.v_scale;
  	if (vc_uiscale > kMaxProgressData) {
-@@ -2791,6 +2883,9 @@ vc_initialize(__unused struct vc_info * vinfo_p)
+@@ -2791,6 +2885,9 @@ vc_initialize(__unused struct vc_info * vinfo_p)
  	} else if (!vc_uiscale) {
  		vc_uiscale = 1;
  	}
@@ -2283,7 +2408,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  }
  
  void
-@@ -2801,6 +2896,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2801,6 +2898,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  	boolean_t graphics_now;
  	uint32_t delay;
  
@@ -2291,7 +2416,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  	if (boot_vinfo) {
  		struct vc_info new_vinfo = vinfo;
  		boolean_t makeMapping = FALSE;
-@@ -2847,6 +2943,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2847,6 +2945,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  #ifndef __LP64__
  			new_vinfo.v_physaddr |= (((uint64_t) boot_vinfo->v_baseAddrHigh) << 32);
  #endif
@@ -2299,7 +2424,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			kprintf("initialize_screen: b=%08llX, w=%08X, h=%08X, r=%08X, d=%08X\n",                  /* (BRINGUP) */
  			    new_vinfo.v_physaddr, new_vinfo.v_width, new_vinfo.v_height, new_vinfo.v_rowbytes, new_vinfo.v_type);       /* (BRINGUP) */
  		}
-@@ -2860,8 +2957,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2860,8 +2959,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_acquired = TRUE;
  		} else {
  			if (makeMapping) {
@@ -2313,7 +2438,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  				 * Framebuffers would normally use VM_WIMG_RT, which
  				 * io_map doesn't support.  However this buffer is set up
  				 * by the bootloader and doesn't require D$ cleaning, so
-@@ -2877,7 +2978,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2877,7 +2980,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  				} else {
  					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
  				}
@@ -2323,7 +2448,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			}
  			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
  		}
-@@ -2927,6 +3030,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2927,6 +3032,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_ops.show_cursor  = vc_reverse_cursor;
  			gc_ops.update_color = vc_update_color;
  			gc_initialize(&vinfo);
@@ -2331,7 +2456,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  		}
  	}
  
-@@ -3004,6 +3108,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -3004,6 +3110,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  		break;
  
  	case kPEReleaseScreen:

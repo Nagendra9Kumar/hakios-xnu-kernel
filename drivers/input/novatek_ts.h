@@ -144,8 +144,15 @@ nvt_firmware_read(const uint8_t *file, uint64_t size, struct nvt_firmware *firmw
 	firmware->sum[0] = nvt_le32(file + 24);
 	firmware->sum[1] = nvt_le32(file + 28);
 	for (uint32_t at = 0x30; at + 16 <= end; at += 16) {
-		if (!nvt_part(firmware, size, nvt_le32(file + at + 8), nvt_le32(file + at), nvt_le32(file + at + 4))) {
+		uint32_t to = nvt_le32(file + at);
+		uint32_t length = nvt_le32(file + at + 4);
+		uint32_t from = nvt_le32(file + at + 8);
+
+		if (!nvt_part(firmware, size, from, to, length)) {
 			return "a part of it lies outside the file";
+		}
+		if (length != 0 && from == 0) {
+			break; /* NT38771 "Header" entry terminates the partition table before extended metadata */
 		}
 	}
 	overlays = file[0x28] & 0x10 ? file[0x28] & 0xf : 0;

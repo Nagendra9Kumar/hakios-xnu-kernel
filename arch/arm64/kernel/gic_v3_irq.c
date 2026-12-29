@@ -618,6 +618,11 @@ gic_v3_irq_cpu_init(void)
 	 * kernel that left in the middle of an interrupt without ending it would leave this one
 	 * waiting for an end that never comes.
 	 */
+	/*
+	 * Clear EOImode (bit 1) so ICC_EOIR1_EL1 drops priority and deactivates
+	 * interrupts (including PPI 27) under MediaTek ATF/GenieZone.
+	 */
+	__builtin_arm_wsr64("ICC_CTLR_EL1", __builtin_arm_rsr64("ICC_CTLR_EL1") & ~(1ULL << 1));
 	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);

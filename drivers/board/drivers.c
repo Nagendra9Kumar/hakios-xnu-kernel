@@ -60,6 +60,12 @@ touch_controller_init(void)
 		} else {
 			darwin_say("touch: this board's touch screen on SPI has no driver in this kernel (CONFIG_TOUCH_SPI)\n");
 		}
+	} else if (darwin_board()->soc != NULL && strcmp(darwin_board()->soc, "mt6899") == 0) {
+		if (CONFIG_TOUCH_SPI) {
+			darwin_touch_spi_init();
+		} else {
+			darwin_say("touch: this board's MT6899 SPI touch screen has no driver in this kernel (CONFIG_TOUCH_SPI)\n");
+		}
 	} else if (PE_parse_boot_argn("touchscreen", &asked, sizeof(asked)) && asked != 0) {
 		/* boot-arg touchscreen=1 asks for the touch screen; read here only to say that this board has none */
 		darwin_say("touch: touchscreen=%d, but this board's board.dts lists no touch controller (\"touch-...\")\n", asked);

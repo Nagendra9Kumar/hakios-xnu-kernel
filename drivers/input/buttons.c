@@ -73,6 +73,7 @@
 DARWIN_DEFINE_SAY(true)
 #define printf say
 
+#include "cache.h"
 #include "mmio.h"
 
 /* ---- the PMIC arbiter ---------------------------------------------------------------------------- */
@@ -587,6 +588,167 @@ out:
 	thread_terminate(current_thread());
 }
 
+/* ---- MediaTek MT6899 PMIF (SWINF_2) + MT6363 read-only keys backend ----------------------------- */
+
+#define MTK_PMIF_PHYS               0x1cc04000ULL
+#define MTK_PMIF_SIZE               0x1000u
+#define MTK_PMIF_INIT_DONE          0x0000u
+#define MTK_PMIF_SWINF2_ACC         0x0880u
+#define MTK_PMIF_SWINF2_RDATA       0x0894u
+#define MTK_PMIF_SWINF2_VLD_CLR     0x08A4u
+#define MTK_PMIF_SWINF2_STA         0x08A8u
+#define MTK_SWINF_FSM(sta)          (((sta) >> 1) & 0x7u)
+#define MTK_SWINF_ERR(sta)          (((sta) >> 18) & 0x1u)
+#define MTK_SWINF_IDLE              0u
+#define MTK_SWINF_WFVLDCLR          6u
+#define MTK_PMIF_CMD_EXT_REG_LONG   3u
+
+#define MT6363_SID                  4u
+#define MT6363_REG_SWCID            0x000bu
+#define MT6363_REG_TOPSTATUS        0x001eu
+/* Active-low debounced key bits in TOPSTATUS (idle = 0x1e). */
+#define MT6363_BIT_PWRKEY           0x02u
+#define MT6363_BIT_VOLDOWN          0x08u
+#define MT6363_BIT_VOLUP            0x10u
+
+static uint64_t
+mtk_ns_since(uint64_t start)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+	return ns;
+}
+
+static const char *
+mtk_pmif_read_byte(vm_offset_t base, uint8_t sid, uint16_t addr, uint8_t *out)
+{
+	volatile uint32_t *acc = (volatile uint32_t *)(base + MTK_PMIF_SWINF2_ACC);
+	volatile uint32_t *rdata = (volatile uint32_t *)(base + MTK_PMIF_SWINF2_RDATA);
+	volatile uint32_t *vld_clr = (volatile uint32_t *)(base + MTK_PMIF_SWINF2_VLD_CLR);
+	volatile uint32_t *sta_reg = (volatile uint32_t *)(base + MTK_PMIF_SWINF2_STA);
+	uint64_t start = mach_absolute_time(), taken;
+	uint32_t sta, cmd, val;
+	const char *problem = NULL;
+
+	darwin_spmi_lock();
+	sta = *sta_reg;
+	if (MTK_SWINF_FSM(sta) == MTK_SWINF_WFVLDCLR) {
+		*vld_clr = 1u;
+		darwin_barrier();
+	}
+	while (MTK_SWINF_FSM(*sta_reg) != MTK_SWINF_IDLE) {
+		if (mtk_ns_since(start) > 10000000ULL) {
+			problem = "PMIF SWINF_2 IDLE timeout";
+			goto out;
+		}
+		__builtin_arm_yield();
+	}
+	cmd = (MTK_PMIF_CMD_EXT_REG_LONG << 30) | ((uint32_t)sid << 24) | (0u << 16) | addr;
+	*acc = cmd;
+	darwin_barrier();
+	while (MTK_SWINF_FSM((sta = *sta_reg)) != MTK_SWINF_WFVLDCLR) {
+		if (mtk_ns_since(start) > 10000000ULL) {
+			problem = "PMIF SWINF_2 WFVLDCLR timeout";
+			goto out;
+		}
+		__builtin_arm_yield();
+	}
+	val = *rdata;
+	*vld_clr = 1u;
+	darwin_barrier();
+	if (MTK_SWINF_ERR(sta)) {
+		problem = "PMIF SWINF_2 transfer error";
+		goto out;
+	}
+	*out = (uint8_t)(val & 0xffu);
+out:
+	darwin_spmi_unlock();
+	taken = mtk_ns_since(start);
+	bus.reads++;
+	bus.total_ns += taken;
+	bus.last_ns = taken;
+	if (taken > bus.longest_ns) {
+		bus.longest_ns = taken;
+	}
+	if (problem != NULL) {
+		bus.failed++;
+	}
+	return problem;
+}
+
+static void
+mt6363_buttons_thread(void *arg, __unused wait_result_t wr)
+{
+	uint32_t steps = (uint32_t)(uintptr_t)arg;
+	vm_offset_t base = ml_io_map(MTK_PMIF_PHYS, MTK_PMIF_SIZE);
+	uint32_t init_done;
+	uint8_t swcid = 0, top = 0;
+	const char *problem;
+	unsigned unread = 0;
+
+	if (base == 0) {
+		printf("buttons: mt6363: failed to map PMIF@%llx\n", MTK_PMIF_PHYS);
+		goto out;
+	}
+	init_done = *(volatile uint32_t *)(base + MTK_PMIF_INIT_DONE);
+	problem = mtk_pmif_read_byte(base, MT6363_SID, MT6363_REG_SWCID, &swcid);
+	if (problem == NULL) {
+		problem = mtk_pmif_read_byte(base, MT6363_SID, MT6363_REG_TOPSTATUS, &top);
+	}
+	if (problem != NULL) {
+		printf("buttons: mt6363: PMIF@1cc04000 INIT_DONE=%u read failed: %s\n", init_done, problem);
+		goto out;
+	}
+	printf("buttons: mt6363: PMIF@1cc04000 INIT_DONE=%u SWCID=0x%02x TOPSTATUS=0x%02x (power=%s vol-down=%s vol-up=%s)\n",
+	    init_done, swcid, top,
+	    (top & MT6363_BIT_PWRKEY) ? "released" : "HELD",
+	    (top & MT6363_BIT_VOLDOWN) ? "released" : "HELD",
+	    (top & MT6363_BIT_VOLUP) ? "released" : "HELD");
+	power.usable = volume_down.usable = volume_up.usable = true;
+	power.last = (top & MT6363_BIT_PWRKEY) == 0;
+	volume_down.last = (top & MT6363_BIT_VOLDOWN) == 0;
+	volume_up.last = (top & MT6363_BIT_VOLUP) == 0;
+	power.live = !power.last;
+	volume_down.live = !volume_down.last;
+	volume_up.live = !volume_up.last;
+	if (steps < 5) {
+		printf("buttons: mt6363: stopping here (buttons_steps=%u)\n", steps);
+		goto out;
+	}
+	printf("buttons: mt6363: watching power, volume-up, volume-down every %u ms (read-only)\n", POLL_MS);
+	for (unsigned tick = 1;; tick++) {
+		problem = mtk_pmif_read_byte(base, MT6363_SID, MT6363_REG_TOPSTATUS, &top);
+		if (problem == NULL) {
+			unread = 0;
+			button_look(&power, (top & MT6363_BIT_PWRKEY) == 0);
+			button_look(&volume_down, (top & MT6363_BIT_VOLDOWN) == 0);
+			button_look(&volume_up, (top & MT6363_BIT_VOLUP) == 0);
+		} else if (++unread >= LET_GO_LOOKS) {
+			struct button *keys[] = { &power, &volume_down, &volume_up };
+
+			for (unsigned k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+				if (keys[k]->down) {
+					keys[k]->down = false;
+					keys[k]->last = false;
+					printf("buttons: %s let go: MT6363 not read for %u looks in a row\n", keys[k]->name, unread);
+					darwin_touch_post(DARWIN_BUTTON_UP, keys[k]->record, 0, 0);
+				}
+			}
+		}
+		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
+			say_summary();
+		}
+		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {
+			printf("buttons: mt6363: more than half of %llu reads have failed: giving up\n", bus.reads);
+			break;
+		}
+		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+	}
+out:
+	thread_terminate(current_thread());
+}
+
 void
 darwin_buttons_init(void)
 {
@@ -605,6 +767,16 @@ darwin_buttons_init(void)
 		enabled = PE_parse_boot_argn("touchscreen", &touch_screen, sizeof(touch_screen)) && touch_screen != 0;
 	}
 	if (!enabled) {
+		return;
+	}
+	if (board->soc != NULL && strcmp(board->soc, "mt6899") == 0) {
+		PE_parse_boot_argn("buttons_steps", &steps, sizeof(steps));
+		if (steps == 0) {
+			return;
+		}
+		if (kernel_thread_start(mt6363_buttons_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
 		return;
 	}
 	if (!darwin_board_has(DARWIN_HAS_BUTTONS_PMIC)) {

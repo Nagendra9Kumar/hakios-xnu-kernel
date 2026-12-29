@@ -25,7 +25,21 @@ main(int argc, char **argv, char **envp)
 	}
 
 	if (mount("apfs", "/darwin", MNT_RDONLY, (void *)"/dev/md1") != 0) {
-		printf("stage0: cannot mount /dev/md1 on /darwin: %s\n", strerror(errno));
+		int mounted = 0;
+
+		for (int i = 0; i < 60; i++) {
+			if (mount("apfs", "/darwin", MNT_RDONLY, (void *)"/dev/ufs_darwin_root") == 0) {
+				mounted = 1;
+				break;
+			}
+			usleep(50000);
+		}
+		if (!mounted) {
+			printf("stage0: cannot mount /dev/md1 or /dev/ufs_darwin_root on /darwin: %s\n", strerror(errno));
+		} else {
+			execve(init_argv[0], init_argv, envp);
+			printf("stage0: cannot run %s: %s\n", init_argv[0], strerror(errno));
+		}
 	} else {
 		execve(init_argv[0], init_argv, envp);
 		printf("stage0: cannot run %s: %s\n", init_argv[0], strerror(errno));
