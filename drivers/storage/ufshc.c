@@ -108,12 +108,25 @@
 #define HCS_UTMRLRDY        (1u << 2)
 #define HCS_UCRDY           (1u << 3)
 #define IS_UTRCS            (1u << 0)
+#define IS_UPMS             (1u << 4)
 #define IS_UCCS             (1u << 10)
 #define IS_FATAL            ((1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17))  /* UE, DFES, UTPES, HCFES, SBFES */
 #define IE_ENABLE_MASK      (IS_UTRCS | IS_FATAL)
 #define UIC_DME_GET         0x01u
 #define UIC_DME_SET         0x02u
 #define UIC_DME_LINKSTARTUP 0x16u
+/* UniPro PA attributes for HS power-mode change (verified on MT6899 klee v95-v97: HS-G1 ~97 MB/s). */
+#define PA_ACTIVETXDATALANES 0x1560u
+#define PA_TXGEAR            0x1568u
+#define PA_TXTERMINATION     0x1569u
+#define PA_HSSERIES          0x156Au
+#define PA_PWRMODE           0x1571u
+#define PA_ACTIVERXDATALANES 0x1580u
+#define PA_RXGEAR            0x1583u
+#define PA_RXTERMINATION     0x1584u
+#define PA_MAXRXHSGEAR       0x1587u
+#define PA_TXHSADAPTTYPE     0x15D4u
+#define PA_PWRMODE_FAST_FAST 0x11u
 #define UPIU_NOP_OUT        0x00u
 #define UPIU_NOP_IN         0x20u
 #define UPIU_QUERY_REQ      0x16u
@@ -2253,6 +2266,43 @@ ufshc_probe_lun(uint8_t lun, struct ufshc_lun_info *info)
 	return 0;
 }
 
+static void
+hc_mtk_gear_up(void)
+{
+	uint32_t want = 1, max_gear = 0, read_pm = 0, hcs, upmcrs;
+	int rc;
+
+	PE_parse_boot_argn("ufs_hs", &want, sizeof(want));
+	if (want == 0) {
+		hc_say("ufs: mtk: ufs_hs=0, staying in PWM mode\n");
+		return;
+	}
+	if (want > 3) {
+		want = 3;
+	}
+	(void)hc_uic_dme_get(PA_MAXRXHSGEAR, &max_gear);
+	if (max_gear != 0 && want > max_gear) {
+		want = max_gear;
+	}
+	(void)hc_uic_dme_set(PA_TXTERMINATION, 1);
+	(void)hc_uic_dme_set(PA_RXTERMINATION, 1);
+	(void)hc_uic_dme_set(PA_ACTIVETXDATALANES, 1);
+	(void)hc_uic_dme_set(PA_ACTIVERXDATALANES, 1);
+	(void)hc_uic_dme_set(PA_HSSERIES, 2); /* Rate B */
+	(void)hc_uic_dme_set(PA_TXGEAR, want);
+	(void)hc_uic_dme_set(PA_RXGEAR, want);
+	(void)hc_uic_dme_set(PA_TXHSADAPTTYPE, 3); /* NO_ADAPT */
+	hc_write(UFSHC_IS, IS_UPMS);
+	rc = hc_uic_dme_set(PA_PWRMODE, PA_PWRMODE_FAST_FAST);
+	(void)hc_wait_reg(UFSHC_IS, IS_UPMS, IS_UPMS, 200000);
+	hc_write(UFSHC_IS, IS_UPMS);
+	hcs = hc_read(UFSHC_HCS);
+	upmcrs = (hcs >> 8) & 7u;
+	(void)hc_uic_dme_get(PA_PWRMODE, &read_pm);
+	hc_say("ufs: mtk: HS-G%u (max=%u) pwrHS rc=%d pm=%#x upmcrs=%u hcs=%08x\n",
+	    want, max_gear, rc, read_pm, upmcrs, hcs);
+}
+
 bool
 ufshc_init_standalone(uint64_t phys_addr, uint32_t spi_irq)
 {
@@ -2432,6 +2482,8 @@ ufshc_init_standalone(uint64_t phys_addr, uint32_t spi_irq)
 		(void)hc_mtk_nop_out();
 		(void)hc_mtk_fdevice_init();
 		(void)hc_mtk_read_dev_desc();
+		hc_mtk_gear_up();
+		(void)hc_mtk_nop_out();
 		hc_make_tur(&tur, 0, 0);
 		(void)hc_place(&hc_slots[0], &tur, 0);
 	}

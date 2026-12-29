@@ -856,12 +856,49 @@ darwin_cpufreq_quiesce(void)
 	llcc_quiesce();
 }
 
+/*
+ * MediaTek MT6899 read-first cpufreq-hw probe (soc/performance-controller@c0dd360).
+ *   mtk_cpufreq=1: map the three 0x120-byte domains and log registers + LUT (zero writes).
+ */
+static void
+mt6899_cpufreq_probe(void)
+{
+	static const uint64_t bases[3] = { 0x0c0dd360ULL, 0x0c0dd480ULL, 0x0c0dd5a0ULL };
+	uint32_t mode = 0;
+
+	if (!PE_parse_boot_argn("mtk_cpufreq", &mode, sizeof(mode)) || mode == 0) {
+		return;
+	}
+	for (unsigned d = 0; d < 3; d++) {
+		vm_offset_t base = ml_io_map((vm_offset_t)bases[d], 0x120);
+		uint32_t en, perf, hw, lat, lut[8];
+
+		if (base == 0) {
+			tell("mtk-cpufreq: domain %u @ %#llx map failed\n", d, (unsigned long long)bases[d]);
+			continue;
+		}
+		en = *(volatile uint32_t *)(base + 0x84);
+		perf = *(volatile uint32_t *)(base + 0x88);
+		hw = *(volatile uint32_t *)(base + 0x8c);
+		lat = *(volatile uint32_t *)(base + 0x110);
+		for (unsigned i = 0; i < 8; i++) {
+			lut[i] = *(volatile uint32_t *)(base + i * 4);
+		}
+		tell("mtk-cpufreq: d%u @ %#llx en=%#x perf=%u hw=%#x lat=%u lut0..7=%x %x %x %x %x %x %x %x\n",
+		    d, (unsigned long long)bases[d], en, perf, hw, lat,
+		    lut[0], lut[1], lut[2], lut[3], lut[4], lut[5], lut[6], lut[7]);
+	}
+}
+
 void
 darwin_cpufreq_init(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint32_t enabled = 0, cores[CPUFREQ_GROUPS] = { 0 }, before, here;
 
+	if (darwin_board()->soc != NULL && strcmp(darwin_board()->soc, "mt6899") == 0) {
+		mt6899_cpufreq_probe();
+	}
 	darwin_cpuload_start();
 	PE_parse_boot_argn("cpufreq", &enabled, sizeof(enabled));
 	if (CONFIG_QCOM_DDR_VOTE) {

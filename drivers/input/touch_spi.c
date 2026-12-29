@@ -1385,6 +1385,11 @@ mtk_thp_find_matrix_start(const int16_t *base)
 	return chosen;
 }
 
+static int32_t mtk_thp_thresh = MTK_THP_TOUCH_THRESH;
+static int32_t mtk_thp_x_off = 0;
+static int32_t mtk_thp_y_off = 0;
+static int32_t mtk_thp_mat_off = 0;
+
 static void
 mtk_thp_track(const int16_t *cur, uint32_t mat_start, struct touch_frame *frame,
     int32_t *peak_val, uint32_t *peak_word)
@@ -1392,6 +1397,8 @@ mtk_thp_track(const int16_t *cur, uint32_t mat_start, struct touch_frame *frame,
 	int32_t pos_max = 0;
 	uint32_t best_i = 0;
 	unsigned slot = 0;
+	int32_t thresh = mtk_thp_thresh;
+	int32_t nb_thresh = thresh / 3;
 
 	memset(frame, 0, sizeof(*frame));
 	for (uint32_t i = 0; i < MTK_THP_NODES; i++) {
@@ -1405,7 +1412,7 @@ mtk_thp_track(const int16_t *cur, uint32_t mat_start, struct touch_frame *frame,
 	}
 	*peak_val = pos_max;
 	*peak_word = mat_start + best_i;
-	if (pos_max < MTK_THP_TOUCH_THRESH) {
+	if (pos_max < thresh) {
 		return;
 	}
 
@@ -1416,7 +1423,7 @@ mtk_thp_track(const int16_t *cur, uint32_t mat_start, struct touch_frame *frame,
 			int nb_hits = 0;
 			bool is_peak = true;
 
-			if (v < MTK_THP_TOUCH_THRESH) {
+			if (v < thresh) {
 				continue;
 			}
 			for (int dx = -1; dx <= 1 && is_peak; dx++) {
@@ -1433,7 +1440,7 @@ mtk_thp_track(const int16_t *cur, uint32_t mat_start, struct touch_frame *frame,
 						continue;
 					}
 					nv = (int32_t)mtk_thp_diff[(uint32_t)nx * MTK_THP_Y_NUM + (uint32_t)ny];
-					if (nv >= 35) {
+					if (nv >= nb_thresh) {
 						nb_hits++;
 					}
 					if (nv > v || (nv == v && (dx < 0 || (dx == 0 && dy < 0)))) {
@@ -1442,7 +1449,7 @@ mtk_thp_track(const int16_t *cur, uint32_t mat_start, struct touch_frame *frame,
 					}
 				}
 			}
-			if (!is_peak || nb_hits < 1) {
+			if (!is_peak || nb_hits < 2) {
 				continue;
 			}
 
@@ -1471,8 +1478,8 @@ mtk_thp_track(const int16_t *cur, uint32_t mat_start, struct touch_frame *frame,
 				}
 			}
 			if (wsum > 0) {
-				int64_t x_px = (xsum * (int64_t)panel_x) / (wsum * (int64_t)(MTK_THP_X_NUM - 1U));
-				int64_t y_px = (ysum * (int64_t)panel_y) / (wsum * (int64_t)(MTK_THP_Y_NUM - 1U));
+				int64_t x_px = (xsum * (int64_t)panel_x) / (wsum * (int64_t)(MTK_THP_X_NUM - 1U)) + mtk_thp_x_off;
+				int64_t y_px = (ysum * (int64_t)panel_y) / (wsum * (int64_t)(MTK_THP_Y_NUM - 1U)) + mtk_thp_y_off;
 
 				if (x_px < 0) {
 					x_px = 0;
@@ -1628,10 +1635,22 @@ mt6899_touch_thread(__unused void *parameter, __unused wait_result_t result)
 
 	panel_x = 1268U;
 	panel_y = 2756U;
-	printf("touch: mt6899[%s]: polling THP 17x37 (%u x %u) every 8 ms\n", transport, panel_x, panel_y);
 	uint32_t base_frames = 0, mat_start = 64U, idle_frames = 0, peak_logs = 0;
+	uint32_t ask_thresh = 0;
 	uint16_t last_seq = 0xFFFFU;
 	bool was_down = false;
+
+	if (PE_parse_boot_argn("touch_thresh", &ask_thresh, sizeof(ask_thresh)) && ask_thresh >= 60U && ask_thresh <= 2000U) {
+		mtk_thp_thresh = (int32_t)ask_thresh;
+	} else {
+		mtk_thp_thresh = 220;
+	}
+	(void)PE_parse_boot_argn("touch_x_off", &mtk_thp_x_off, sizeof(mtk_thp_x_off));
+	(void)PE_parse_boot_argn("touch_y_off", &mtk_thp_y_off, sizeof(mtk_thp_y_off));
+	(void)PE_parse_boot_argn("touch_mat_off", &mtk_thp_mat_off, sizeof(mtk_thp_mat_off));
+	printf("touch: mt6899[%s]: polling THP 17x37 (%u x %u) every 8 ms (thresh=%d nb>=2 xoff=%d yoff=%d moff=%d)\n",
+	    transport, panel_x, panel_y, (int)mtk_thp_thresh,
+	    (int)mtk_thp_x_off, (int)mtk_thp_y_off, (int)mtk_thp_mat_off);
 	for (unsigned tick = 1; touch_begin(); tick++) {
 		bool irq_low = !mtk_gpio_get(MTK_PIN_TS_INT);
 
@@ -1664,6 +1683,10 @@ mt6899_touch_thread(__unused void *parameter, __unused wait_result_t result)
 							mtk_thp_base[i] = (int16_t)(mtk_thp_sum[i] / 8);
 						}
 						mat_start = mtk_thp_find_matrix_start(mtk_thp_base);
+						if ((int32_t)mat_start + mtk_thp_mat_off >= 0 &&
+						    (int32_t)mat_start + mtk_thp_mat_off + (int32_t)MTK_THP_NODES <= (int32_t)MTK_THP_WORDS) {
+							mat_start = (uint32_t)((int32_t)mat_start + mtk_thp_mat_off);
+						}
 						printf("touch: mt6899: THP ready (seq=%u), tap 1.top-left 2.center 3.bot-right\n", seq);
 					}
 				} else {

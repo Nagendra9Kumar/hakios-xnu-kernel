@@ -62,6 +62,44 @@
 #include "src/commands.c"         /* the commands taken over USB */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
 
+/* klee: show the tail of a buffer on the panel as readable ASCII text. */
+static void
+screen_tail(const char *buf, uint64_t len, unsigned max_lines)
+{
+	uint64_t start = 0, seen = 0;
+	unsigned blanks = 0;
+
+	if (ST->con_out == NULL || ST->con_out->clear_screen == NULL) {
+		return;
+	}
+	for (uint64_t i = len; i > 0 && seen <= max_lines; i--) {
+		if (buf[i - 1] == '\n') {
+			seen++;
+			start = i - 1;
+		}
+	}
+	if (start < len && buf[start] == '\n') {
+		start++;
+	}
+	ST->con_out->clear_screen(ST->con_out);
+	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
+	for (uint64_t i = start; i < len; i++) {
+		char c = buf[i];
+
+		if (c == '\n') {
+			if (blanks >= 2) {
+				continue;
+			}
+			blanks++;
+		} else if (c != '\r' && c != '\t' && (c < 0x20 || c > 0x7e)) {
+			continue;
+		} else if (c > 0x20) {
+			blanks = 0;
+		}
+		put_char(c);
+	}
+}
+
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
 {
@@ -125,9 +163,35 @@ efi_main(efi_handle image, efi_system_table *st)
 		}
 	}
 
-	/* One-shot mode: run the kernel that came with the image, then reset. */
+	/* One-shot mode: run the kernel that came with the image, then hold so the
+	 * panic/log tail stays readable and fetchable over USB (no expdb write). */
 	if (have_payload) {
 		run_kernel(0, 0);
+	}
+	{
+		const char *pram = (const char *)PANIC_LOG_BASE;
+		uint64_t printable = 0;
+
+		for (uint64_t i = 0; i < PANIC_LOG_SIZE; i++) {
+			if ((pram[i] >= 0x20 && pram[i] <= 0x7e) || pram[i] == '\n') {
+				printable++;
+			}
+		}
+		if (printable > 256) {
+			screen_tail(pram, PANIC_LOG_SIZE, 44);
+		} else {
+			screen_tail(out_buf, staged_len, 44);
+		}
+	}
+	print("\n(held after the kernel: long-press power to reboot)\n");
+	if (usb_start()) {
+		print("usb: fastboot get_staged log.txt fetches the full log\n");
+		flush_log();
+		usb_command_loop();
+	}
+	for (;;) {
+		wdt_pet();
+		BS->stall(1000000);
 	}
 	reboot();
 	return 0;

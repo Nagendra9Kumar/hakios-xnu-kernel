@@ -51,8 +51,12 @@ put_char(char c)
 	if (ST->con_out != NULL && !screen_quiet) {
 		if (c == '\n') {
 			w[0] = '\r', w[1] = '\n';
+		} else if (c == '\r' || c == '\t' || (c >= 0x20 && c <= 0x7e)) {
+			w[0] = (char16)(uint8_t)c;
 		} else {
-			w[0] = (char16)c;
+			/* klee: keep the panel strictly printable ASCII so arbitrary bytes
+			 * from the kernel log never turn into UTF-16 noise hiding panic text. */
+			return;
 		}
 		ST->con_out->output_string(ST->con_out, w);
 	}
