@@ -140,6 +140,32 @@ struct mali_state {
 
 static struct mali_state g_mali;
 
+static void __printflike(1, 2)
+mali_say(const char *fmt, ...)
+{
+	char buf[256];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n > 0) {
+		uint32_t cp = ((uint32_t)n >= sizeof(buf)) ? ((uint32_t)sizeof(buf) - 1u) : (uint32_t)n;
+
+		loader_log_line(buf);
+		if (ml_get_interrupts_enabled()) {
+			printf("%s", buf);
+		}
+		if (g_mali_log_len + cp + 1u < sizeof(g_mali_log)) {
+			memcpy(g_mali_log + g_mali_log_len, buf, cp);
+			g_mali_log_len += cp;
+			g_mali_log[g_mali_log_len] = '\0';
+		}
+	}
+}
+#define darwin_say mali_say
+
 static inline uint32_t
 mali_rd(vm_offset_t base, uint32_t off)
 {
@@ -639,7 +665,8 @@ darwin_mali_mt6899_init(void)
 		    (((ack1 ^ ack0) & M_GLB_PING) != 0) ? "ACK OK!!" : "TIMEOUT",
 		    i, ack0, ack1, in_p[0]);
 	}
-	darwin_say("mali: mt6899: === END ===\n");
+	mali_say("mali: mt6899: === END ===\n");
 }
+#undef darwin_say
 
 #endif /* _DARWIN_MALI_MT6899_H */

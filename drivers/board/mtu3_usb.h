@@ -196,6 +196,8 @@ extern bool     loader_log_wrapped;
 #define MTU3_LOADER_HEAD        (256u * 1024u)
 #define MTU3_LOADER_RING        (1024u * 1024u)
 extern void psci_system_reset(void);
+static char g_mali_log[4096];
+static uint32_t g_mali_log_len;
 
 struct mtu3_state {
 	vm_offset_t mac;
@@ -958,7 +960,17 @@ mtu3_poll_once(struct mtu3_state *u)
 			u->ring_pos = 0;
 			u->ring_seen_wrap = false;
 		}
-		mtu3_out_str("\r\n=== klee HakiOS USB console live (type 'log' for full boot log) ===\r\nklee> ");
+		mtu3_out_str("\r\n=== klee HakiOS USB console live ===\r\n");
+		mtu3_out_printf("usb: ep1_out csr0=%#x csr1=%#x csr2=%#x csr3=%#x rx=%u tx=%u rst=%u setup=%u\r\n",
+		    mtu3_rd(u->mac, U3D_RXCSR0(1)), mtu3_rd(u->mac, U3D_RXCSR1(1)),
+		    mtu3_rd(u->mac, U3D_RXCSR2(1)), mtu3_rd(u->mac, U3D_RXCSR3(1)),
+		    u->rx_bytes, u->tx_bytes, u->reset_cnt, u->setup_cnt);
+		if (g_mali_log_len > 0) {
+			mtu3_out_str("--- MALI LOG ---\r\n");
+			mtu3_out_put(g_mali_log, g_mali_log_len);
+			mtu3_out_str("--- END MALI ---\r\n");
+		}
+		mtu3_out_str("klee> ");
 	} else if (u->dtr) {
 		mtu3_dump_loader_log(u, false);
 	}
