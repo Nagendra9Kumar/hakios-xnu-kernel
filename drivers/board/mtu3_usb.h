@@ -312,11 +312,17 @@ static const uint8_t mtu3_mux_bos_desc[12] = {
 	7, 0x10, 0x02, 0x02, 0x00, 0x00, 0x00
 };
 
-/* Config 1: PTP only (matching iPhone default configuration slot 1) */
-static const uint8_t mtu3_mux_cfg1_desc[18] = {
-	9, 0x02, 18, 0x00, 1, 1, 0, 0xc0, 250,
+/* Config 1: PTP + Apple Mobile Device (usbmux, so interface 0xff/0xfe/0x02 is active immediately on config 1) */
+static uint8_t mtu3_mux_cfg1_desc[41] = {
+	9, 0x02, 41, 0x00, 2, 1, 0, 0xc0, 250,
 	/* Interface 0: PTP (Still Image Capture) */
-	9, 0x04, 0, 0, 0, 0x06, 0x01, 0x01, 0
+	9, 0x04, 0, 0, 0, 0x06, 0x01, 0x01, 0,
+	/* Interface 1: Apple Mobile Device (usbmux) */
+	9, 0x04, 1, 0, 2, 0xff, 0xfe, 0x02, 0,
+	/* EP1 OUT: Bulk */
+	7, 0x05, 0x01, 0x02, 0x00, 0x02, 0,
+	/* EP1 IN: Bulk */
+	7, 0x05, 0x81, 0x02, 0x00, 0x02, 0
 };
 
 /* Config 2: Apple Mobile Device (usbmux, single interface) */
@@ -612,6 +618,10 @@ mtu3_handle_setup(struct mtu3_state *u, const uint8_t s[8])
 				uint16_t maxp = (spd == MTU3_SPEED_FULL) ? 64u : 512u;
 
 				if (u->usbmux_mode) {
+					mtu3_mux_cfg1_desc[31] = (uint8_t)(maxp & 0xff);
+					mtu3_mux_cfg1_desc[32] = (uint8_t)(maxp >> 8);
+					mtu3_mux_cfg1_desc[38] = (uint8_t)(maxp & 0xff);
+					mtu3_mux_cfg1_desc[39] = (uint8_t)(maxp >> 8);
 					mtu3_mux_cfg2_desc[22] = (uint8_t)(maxp & 0xff);
 					mtu3_mux_cfg2_desc[23] = (uint8_t)(maxp >> 8);
 					mtu3_mux_cfg2_desc[29] = (uint8_t)(maxp & 0xff);
@@ -731,6 +741,29 @@ mtu3_handle_setup(struct mtu3_state *u, const uint8_t s[8])
 			mtu3_ep0_stall(u, true);
 			return;
 		}
+	}
+
+	if ((bm & 0x60u) == 0x40u && req == 0x55 && (bm & 0x80u)) {
+		/* Vendor diagnostic: live MTU3 EP1/usbmux counters & CSRs */
+		uint32_t st[8] = {
+			u->rx_bytes,
+			u->tx_bytes,
+			u->last_rx_csr3,
+			mtu3_rd(u->mac, U3D_RXCSR0(1)),
+			mtu3_rd(u->mac, U3D_TXCSR0(1)),
+			g_lmux_tx_head,
+			g_lmux_tx_tail,
+			(uint32_t)u->active_cfg | ((uint32_t)u->configured << 8) | (u->reset_cnt << 16)
+		};
+		uint32_t len = (wlen < sizeof(st)) ? wlen : (uint32_t)sizeof(st);
+		memcpy(u->ep0_buf, st, len);
+		csr = (mtu3_rd(u->mac, U3D_EP0CSR) & EP0_W1C_BITS) | EP0_SETUPPKTRDY | EP0_DPHTX;
+		mtu3_wr(u->mac, U3D_EP0CSR, csr);
+		u->ep0_in_len = (uint16_t)len;
+		u->ep0_in_pos = 0;
+		u->ep0_in_active = true;
+		mtu3_ep0_send_next(u);
+		return;
 	}
 
 	if ((bm & 0x60u) == 0x20u) {
@@ -1080,8 +1113,11 @@ mtu3_poll_once(struct mtu3_state *u)
 	uint32_t rxcsr = mtu3_rd(u->mac, U3D_RXCSR0(1));
 	if (rxcsr & RX_RXPKTRDY) {
 		uint32_t rxcsr3 = mtu3_rd(u->mac, U3D_RXCSR3(1));
-		uint32_t cnt = rxcsr3 & 0xfffu;
+		uint32_t cnt = (rxcsr3 >> 16) & 0xffffu;
 
+		if (cnt == 0) {
+			cnt = rxcsr3 & 0xfffu;
+		}
 		u->last_rx_csr3 = rxcsr3;
 		if (cnt > 0 && cnt <= u->bulk_maxp) {
 			uint8_t buf[512];
