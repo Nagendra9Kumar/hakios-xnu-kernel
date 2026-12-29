@@ -23,6 +23,7 @@
 #include "kernel.h"
 #include "log.h"
 #include "time.h"
+#include "klee_usbmux.h"
 
 /* Hardware addresses from klee /proc/iomem */
 #define MTU3_MAC_PHYS           0x11201000ULL
@@ -196,14 +197,14 @@ extern bool     loader_log_wrapped;
 #define MTU3_LOADER_HEAD        (256u * 1024u)
 #define MTU3_LOADER_RING        (1024u * 1024u)
 extern void psci_system_reset(void);
-static char g_mali_log[4096];
-static uint32_t g_mali_log_len;
 
 struct mtu3_state {
 	vm_offset_t mac;
 	vm_offset_t ippc;
 	bool        separate_fifo;
+	bool        usbmux_mode;
 	bool        configured;
+	uint8_t     active_cfg;
 	bool        dtr;
 	bool        host_synced;
 	bool        ep0_in_active;
@@ -215,7 +216,7 @@ struct mtu3_state {
 	uint16_t    ep0_out_len;
 	uint16_t    ep0_out_pos;
 	uint16_t    bulk_maxp;
-	uint8_t     ep0_buf[128];
+	uint8_t     ep0_buf[256];
 	uint8_t     line_coding[7];
 	uint32_t    head_pos;
 	uint32_t    ring_pos;
@@ -290,6 +291,122 @@ mtu3_fifo_rd(vm_offset_t base, uint32_t ep, uint8_t *dst, uint32_t len)
 
 		memcpy(dst + i, &w, len - i);
 	}
+}
+
+/* USB 2.1 native iPhone usbmux descriptors (05ac:12a8, bNumConfigurations=4, AppleUSBMux 0xff/0xfe/0x02) */
+static const uint8_t mtu3_mux_dev_desc[18] = {
+	18, 0x01, 0x10, 0x02, 0x00, 0x00, 0x00, 64,
+	0xac, 0x05,             /* idVendor  = 0x05AC (Apple) */
+	0xa8, 0x12,             /* idProduct = 0x12A8 (iPhone) */
+	0x01, 0x10,             /* bcdDevice = 10.01 */
+	1, 2, 3, 4              /* iManufacturer, iProduct, iSerial, bNumConfigurations */
+};
+
+static const uint8_t mtu3_mux_dev_qual[10] = {
+	10, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 64, 4, 0
+};
+
+/* Binary Object Store (BOS) descriptor with USB 2.0 Extension capability (0x0f) */
+static const uint8_t mtu3_mux_bos_desc[12] = {
+	5, 0x0f, 12, 0x00, 1,
+	7, 0x10, 0x02, 0x02, 0x00, 0x00, 0x00
+};
+
+/* Config 1: PTP only (matching iPhone default configuration slot 1) */
+static const uint8_t mtu3_mux_cfg1_desc[18] = {
+	9, 0x02, 18, 0x00, 1, 1, 0, 0xc0, 250,
+	/* Interface 0: PTP (Still Image Capture) */
+	9, 0x04, 0, 0, 0, 0x06, 0x01, 0x01, 0
+};
+
+/* Config 2: Apple Mobile Device (usbmux, single interface) */
+static uint8_t mtu3_mux_cfg2_desc[32] = {
+	9, 0x02, 32, 0x00, 1, 2, 0, 0xc0, 250,
+	/* Interface 0: Apple Mobile Device (usbmux) */
+	9, 0x04, 0, 0, 2, 0xff, 0xfe, 0x02, 0,
+	/* EP1 OUT: Bulk */
+	7, 0x05, 0x01, 0x02, 0x00, 0x02, 0,
+	/* EP1 IN: Bulk */
+	7, 0x05, 0x81, 0x02, 0x00, 0x02, 0
+};
+
+/* Config 3: PTP + Apple Mobile Device (usbmux) */
+static uint8_t mtu3_mux_cfg3_desc[41] = {
+	9, 0x02, 41, 0x00, 2, 3, 0, 0xc0, 250,
+	/* Interface 0: PTP (Still Image Capture) */
+	9, 0x04, 0, 0, 0, 0x06, 0x01, 0x01, 0,
+	/* Interface 1: Apple Mobile Device (usbmux) */
+	9, 0x04, 1, 0, 2, 0xff, 0xfe, 0x02, 0,
+	/* EP1 OUT: Bulk */
+	7, 0x05, 0x01, 0x02, 0x00, 0x02, 0,
+	/* EP1 IN: Bulk */
+	7, 0x05, 0x81, 0x02, 0x00, 0x02, 0
+};
+
+/* Config 4: PTP + Apple Mobile Device (usbmux, preferred by usbmuxd) */
+static uint8_t mtu3_mux_cfg4_desc[41] = {
+	9, 0x02, 41, 0x00, 2, 4, 0, 0xc0, 250,
+	/* Interface 0: PTP (Still Image Capture) */
+	9, 0x04, 0, 0, 0, 0x06, 0x01, 0x01, 0,
+	/* Interface 1: Apple Mobile Device (usbmux) */
+	9, 0x04, 1, 0, 2, 0xff, 0xfe, 0x02, 0,
+	/* EP1 OUT: Bulk */
+	7, 0x05, 0x01, 0x02, 0x00, 0x02, 0,
+	/* EP1 IN: Bulk */
+	7, 0x05, 0x81, 0x02, 0x00, 0x02, 0
+};
+
+/* Thread-safe TX ring used by klee_usb_send() in usbmux=1 mode */
+static uint8_t g_lmux_tx[65536];
+static volatile uint32_t g_lmux_tx_head, g_lmux_tx_tail;
+static lck_grp_t *g_lmux_tx_grp;
+static lck_mtx_t *g_lmux_tx_lock;
+
+static uint32_t
+lmux_tx_free(void)
+{
+	uint32_t h = g_lmux_tx_head, t = g_lmux_tx_tail;
+	return (t + (uint32_t)sizeof(g_lmux_tx) - h - 1u) % (uint32_t)sizeof(g_lmux_tx);
+}
+
+static bool
+klee_usb_send(const void *header, uint32_t header_len, const void *data, uint32_t data_len, bool wait)
+{
+	uint32_t total = header_len + data_len;
+	if (!g_mtu3.usbmux_mode || !g_mtu3.configured || g_lmux_tx_lock == NULL || total + 4u >= sizeof(g_lmux_tx)) {
+		return false;
+	}
+	uint32_t waited = 0;
+	lck_mtx_lock(g_lmux_tx_lock);
+	while (lmux_tx_free() < total + 4u) {
+		if (!wait || !g_mtu3.configured || waited >= 2000u) {
+			lck_mtx_unlock(g_lmux_tx_lock);
+			return false;
+		}
+		lck_mtx_unlock(g_lmux_tx_lock);
+		delay_for_interval(1, NSEC_PER_MSEC);
+		waited++;
+		lck_mtx_lock(g_lmux_tx_lock);
+	}
+	/* Frame length prefix (u32 LE) so MTU3 sends exact USB bulk transfers with ZLP on maxp boundary */
+	uint8_t lbuf[4];
+	memcpy(lbuf, &total, 4);
+	for (uint32_t i = 0; i < 4; i++) {
+		g_lmux_tx[g_lmux_tx_head] = lbuf[i];
+		g_lmux_tx_head = (g_lmux_tx_head + 1u) % (uint32_t)sizeof(g_lmux_tx);
+	}
+	const uint8_t *hp = (const uint8_t *)header;
+	for (uint32_t i = 0; i < header_len; i++) {
+		g_lmux_tx[g_lmux_tx_head] = hp[i];
+		g_lmux_tx_head = (g_lmux_tx_head + 1u) % (uint32_t)sizeof(g_lmux_tx);
+	}
+	const uint8_t *dp = (const uint8_t *)data;
+	for (uint32_t i = 0; i < data_len; i++) {
+		g_lmux_tx[g_lmux_tx_head] = dp[i];
+		g_lmux_tx_head = (g_lmux_tx_head + 1u) % (uint32_t)sizeof(g_lmux_tx);
+	}
+	lck_mtx_unlock(g_lmux_tx_lock);
+	return true;
 }
 
 /* USB 2.0 CDC-ACM descriptors */
@@ -483,32 +600,76 @@ mtu3_handle_setup(struct mtu3_state *u, const uint8_t s[8])
 			uint32_t len = 0;
 
 			if (dtype == 0x01) {
-				memcpy(u->ep0_buf, mtu3_dev_desc, sizeof(mtu3_dev_desc));
-				len = sizeof(mtu3_dev_desc);
+				if (u->usbmux_mode) {
+					memcpy(u->ep0_buf, mtu3_mux_dev_desc, sizeof(mtu3_mux_dev_desc));
+					len = sizeof(mtu3_mux_dev_desc);
+				} else {
+					memcpy(u->ep0_buf, mtu3_dev_desc, sizeof(mtu3_dev_desc));
+					len = sizeof(mtu3_dev_desc);
+				}
 			} else if (dtype == 0x02) {
 				uint32_t spd = SSUSB_DEV_SPEED(mtu3_rd(u->mac, U3D_DEVICE_CONF));
 				uint16_t maxp = (spd == MTU3_SPEED_FULL) ? 64u : 512u;
 
-				mtu3_cfg_desc[57] = (uint8_t)(maxp & 0xff);
-				mtu3_cfg_desc[58] = (uint8_t)(maxp >> 8);
-				mtu3_cfg_desc[64] = (uint8_t)(maxp & 0xff);
-				mtu3_cfg_desc[65] = (uint8_t)(maxp >> 8);
-				memcpy(u->ep0_buf, mtu3_cfg_desc, sizeof(mtu3_cfg_desc));
-				len = sizeof(mtu3_cfg_desc);
+				if (u->usbmux_mode) {
+					mtu3_mux_cfg2_desc[22] = (uint8_t)(maxp & 0xff);
+					mtu3_mux_cfg2_desc[23] = (uint8_t)(maxp >> 8);
+					mtu3_mux_cfg2_desc[29] = (uint8_t)(maxp & 0xff);
+					mtu3_mux_cfg2_desc[30] = (uint8_t)(maxp >> 8);
+					mtu3_mux_cfg3_desc[31] = (uint8_t)(maxp & 0xff);
+					mtu3_mux_cfg3_desc[32] = (uint8_t)(maxp >> 8);
+					mtu3_mux_cfg3_desc[38] = (uint8_t)(maxp & 0xff);
+					mtu3_mux_cfg3_desc[39] = (uint8_t)(maxp >> 8);
+					mtu3_mux_cfg4_desc[31] = (uint8_t)(maxp & 0xff);
+					mtu3_mux_cfg4_desc[32] = (uint8_t)(maxp >> 8);
+					mtu3_mux_cfg4_desc[38] = (uint8_t)(maxp & 0xff);
+					mtu3_mux_cfg4_desc[39] = (uint8_t)(maxp >> 8);
+					if (didx == 0) {
+						memcpy(u->ep0_buf, mtu3_mux_cfg1_desc, sizeof(mtu3_mux_cfg1_desc));
+						len = sizeof(mtu3_mux_cfg1_desc);
+					} else if (didx == 1) {
+						memcpy(u->ep0_buf, mtu3_mux_cfg2_desc, sizeof(mtu3_mux_cfg2_desc));
+						len = sizeof(mtu3_mux_cfg2_desc);
+					} else if (didx == 2) {
+						memcpy(u->ep0_buf, mtu3_mux_cfg3_desc, sizeof(mtu3_mux_cfg3_desc));
+						len = sizeof(mtu3_mux_cfg3_desc);
+					} else if (didx == 3) {
+						memcpy(u->ep0_buf, mtu3_mux_cfg4_desc, sizeof(mtu3_mux_cfg4_desc));
+						len = sizeof(mtu3_mux_cfg4_desc);
+					} else {
+						mtu3_ep0_stall(u, true);
+						return;
+					}
+				} else {
+					mtu3_cfg_desc[57] = (uint8_t)(maxp & 0xff);
+					mtu3_cfg_desc[58] = (uint8_t)(maxp >> 8);
+					mtu3_cfg_desc[64] = (uint8_t)(maxp & 0xff);
+					mtu3_cfg_desc[65] = (uint8_t)(maxp >> 8);
+					memcpy(u->ep0_buf, mtu3_cfg_desc, sizeof(mtu3_cfg_desc));
+					len = sizeof(mtu3_cfg_desc);
+				}
+			} else if (dtype == 0x0f && u->usbmux_mode) {
+				memcpy(u->ep0_buf, mtu3_mux_bos_desc, sizeof(mtu3_mux_bos_desc));
+				len = sizeof(mtu3_mux_bos_desc);
 			} else if (dtype == 0x06) {
-				memcpy(u->ep0_buf, mtu3_dev_qual, sizeof(mtu3_dev_qual));
-				len = sizeof(mtu3_dev_qual);
+				if (u->usbmux_mode) {
+					memcpy(u->ep0_buf, mtu3_mux_dev_qual, sizeof(mtu3_mux_dev_qual));
+					len = sizeof(mtu3_mux_dev_qual);
+				} else {
+					memcpy(u->ep0_buf, mtu3_dev_qual, sizeof(mtu3_dev_qual));
+					len = sizeof(mtu3_dev_qual);
+				}
 			} else if (dtype == 0x03) {
 				if (didx == 0) {
 					u->ep0_buf[0] = 4; u->ep0_buf[1] = 3;
 					u->ep0_buf[2] = 0x09; u->ep0_buf[3] = 0x04;
 					len = 4;
 				} else if (didx == 1) {
-					len = mtu3_make_str_desc(u->ep0_buf, "HakiOS");
+					len = mtu3_make_str_desc(u->ep0_buf, u->usbmux_mode ? "Apple Inc." : "HakiOS");
 				} else if (didx == 2) {
-					len = mtu3_make_str_desc(u->ep0_buf, "klee-xnu-usb");
+					len = mtu3_make_str_desc(u->ep0_buf, u->usbmux_mode ? "iPhone" : "klee-xnu-usb");
 				} else if (didx == 3) {
-					len = mtu3_make_str_desc(u->ep0_buf, "KLEE1");
+					len = mtu3_make_str_desc(u->ep0_buf, u->usbmux_mode ? "00008110000000000000001E" : "KLEE1");
 				} else {
 					mtu3_ep0_stall(u, true);
 					return;
@@ -529,7 +690,7 @@ mtu3_handle_setup(struct mtu3_state *u, const uint8_t s[8])
 			return;
 		}
 		case 0x08: /* GET_CONFIGURATION */
-			u->ep0_buf[0] = u->configured ? 1u : 0u;
+			u->ep0_buf[0] = u->active_cfg;
 			csr = (mtu3_rd(u->mac, U3D_EP0CSR) & EP0_W1C_BITS) | EP0_SETUPPKTRDY | EP0_DPHTX;
 			mtu3_wr(u->mac, U3D_EP0CSR, csr);
 			u->ep0_in_len = (wlen > 0) ? 1u : 0u;
@@ -538,9 +699,14 @@ mtu3_handle_setup(struct mtu3_state *u, const uint8_t s[8])
 			mtu3_ep0_send_next(u);
 			return;
 		case 0x09: /* SET_CONFIGURATION */
-			u->configured = ((wval & 0xffu) != 0);
+			u->active_cfg = (uint8_t)(wval & 0xffu);
+			u->configured = (u->active_cfg != 0);
 			if (u->configured) {
 				mtu3_cfg_eps(u);
+			}
+			if (u->usbmux_mode) {
+				if (!u->configured) klee_usbmux_reset();
+				klee_usbmux_iokit(u->configured ? 1 : 0);
 			}
 			csr = (mtu3_rd(u->mac, U3D_EP0CSR) & EP0_W1C_BITS) | EP0_SETUPPKTRDY | EP0_DATAEND;
 			mtu3_wr(u->mac, U3D_EP0CSR, csr);
@@ -843,7 +1009,12 @@ mtu3_poll_once(struct mtu3_state *u)
 		mtu3_wr(u->mac, U3D_COMMON_USB_INTR, com); /* W1C */
 		if (com & RESET_INTR) {
 			u->reset_cnt++;
+			if (u->usbmux_mode && u->configured) {
+				klee_usbmux_reset();
+				klee_usbmux_iokit(0);
+			}
 			u->configured = false;
+			u->active_cfg = 0;
 			u->dtr = false;
 			u->host_synced = false;
 			u->ep0_state = EP0_ST_SETUP;
@@ -905,7 +1076,7 @@ mtu3_poll_once(struct mtu3_state *u)
 		return;
 	}
 
-	/* EP1 OUT: commands from host */
+	/* EP1 OUT: usbmux packets or interactive CDC-ACM commands */
 	uint32_t rxcsr = mtu3_rd(u->mac, U3D_RXCSR0(1));
 	if (rxcsr & RX_RXPKTRDY) {
 		uint32_t rxcsr3 = mtu3_rd(u->mac, U3D_RXCSR3(1));
@@ -917,6 +1088,11 @@ mtu3_poll_once(struct mtu3_state *u)
 
 			mtu3_fifo_rd(u->mac, 1, buf, cnt);
 			u->rx_bytes += cnt;
+			if (u->usbmux_mode) {
+				mtu3_wr(u->mac, U3D_RXCSR0(1), (rxcsr & RX_W1C_BITS) | RX_RXPKTRDY);
+				klee_usbmux_input(buf, cnt);
+				goto tx_pump;
+			}
 			for (uint32_t i = 0; i < cnt; i++) {
 				char ch = (char)buf[i];
 
@@ -939,38 +1115,46 @@ mtu3_poll_once(struct mtu3_state *u)
 		mtu3_wr(u->mac, U3D_RXCSR0(1), (rxcsr & RX_W1C_BITS) | RX_RXPKTRDY);
 	}
 
-	/* On fresh DTR connect, send banner and start near tail (use 'log' cmd for full history) */
-	if (u->dtr && !u->host_synced) {
-		uint32_t llen = loader_log_len;
-
-		u->host_synced = true;
-		if (llen > MTU3_LOADER_HEAD) {
-			u->head_pos = MTU3_LOADER_HEAD;
-			u->ring_seen_wrap = loader_log_wrapped;
-			u->ring_pos = loader_log_ring_at % MTU3_LOADER_RING;
-			if (u->ring_pos > 16384u) {
-				u->ring_pos -= 16384u;
-			} else if (loader_log_wrapped) {
-				u->ring_pos = (u->ring_pos + MTU3_LOADER_RING - 16384u) % MTU3_LOADER_RING;
-			} else {
-				u->ring_pos = 0;
+tx_pump:
+	if (u->usbmux_mode) {
+		static uint32_t cur_rem;
+		static bool need_zlp;
+		uint32_t txcsr = mtu3_rd(u->mac, U3D_TXCSR0(1));
+		if (!(txcsr & TX_TXPKTRDY)) {
+			uint32_t maxp = (u->bulk_maxp > 0 && u->bulk_maxp <= 512u) ? u->bulk_maxp : 512u;
+			if (cur_rem == 0 && need_zlp) {
+				need_zlp = false;
+				mtu3_wr(u->mac, U3D_TXCSR0(1), (txcsr & TX_W1C_BITS) | TX_TXPKTRDY);
+			} else if (cur_rem == 0 && g_lmux_tx_head != g_lmux_tx_tail) {
+				uint8_t lbuf[4];
+				for (uint32_t i = 0; i < 4; i++) {
+					lbuf[i] = g_lmux_tx[g_lmux_tx_tail];
+					g_lmux_tx_tail = (g_lmux_tx_tail + 1u) % (uint32_t)sizeof(g_lmux_tx);
+				}
+				memcpy(&cur_rem, lbuf, 4);
+				need_zlp = (cur_rem > 0 && (cur_rem % maxp) == 0);
 			}
-		} else {
-			u->head_pos = (llen > 16384u) ? (llen - 16384u) : 0u;
-			u->ring_pos = 0;
-			u->ring_seen_wrap = false;
+			if (cur_rem > 0) {
+				uint8_t pkt[512];
+				uint32_t n = cur_rem < maxp ? cur_rem : maxp;
+				for (uint32_t i = 0; i < n; i++) {
+					pkt[i] = g_lmux_tx[g_lmux_tx_tail];
+					g_lmux_tx_tail = (g_lmux_tx_tail + 1u) % (uint32_t)sizeof(g_lmux_tx);
+				}
+				cur_rem -= n;
+				mtu3_fifo_wr(u->mac, 1, pkt, n);
+				mtu3_wr(u->mac, U3D_TXCSR0(1), (txcsr & TX_W1C_BITS) | TX_TXPKTRDY);
+				u->tx_bytes += n;
+			}
 		}
+		return;
+	}
+
+	/* On fresh DTR connect, send banner and replay full loader_log */
+	if (u->dtr && !u->host_synced) {
+		u->host_synced = true;
 		mtu3_out_str("\r\n=== klee HakiOS USB console live ===\r\n");
-		mtu3_out_printf("usb: ep1_out csr0=%#x csr1=%#x csr2=%#x csr3=%#x rx=%u tx=%u rst=%u setup=%u\r\n",
-		    mtu3_rd(u->mac, U3D_RXCSR0(1)), mtu3_rd(u->mac, U3D_RXCSR1(1)),
-		    mtu3_rd(u->mac, U3D_RXCSR2(1)), mtu3_rd(u->mac, U3D_RXCSR3(1)),
-		    u->rx_bytes, u->tx_bytes, u->reset_cnt, u->setup_cnt);
-		if (g_mali_log_len > 0) {
-			mtu3_out_str("--- MALI LOG ---\r\n");
-			mtu3_out_put(g_mali_log, g_mali_log_len);
-			mtu3_out_str("--- END MALI ---\r\n");
-		}
-		mtu3_out_str("klee> ");
+		mtu3_dump_loader_log(u, true);
 	} else if (u->dtr) {
 		mtu3_dump_loader_log(u, false);
 	}
@@ -1007,7 +1191,7 @@ mtu3_usb_thread(void *arg, wait_result_t wr)
 	thread_set_thread_name(current_thread(), "mtu3-usb-log");
 	for (;;) {
 		mtu3_poll_once(u);
-		if (u->configured && u->out_head != u->out_tail) {
+		if (u->configured && (u->out_head != u->out_tail || (u->usbmux_mode && g_lmux_tx_head != g_lmux_tx_tail))) {
 			delay_for_interval(200, NSEC_PER_USEC);
 		} else {
 			delay_for_interval(1, NSEC_PER_MSEC);
@@ -1018,7 +1202,7 @@ mtu3_usb_thread(void *arg, wait_result_t wr)
 static void
 darwin_mtu3_usb_init(void)
 {
-	uint32_t ask = 0, hold_s = 0;
+	uint32_t ask = 0, mux_ask = 0, hold_s = 0;
 	uint32_t hwid, pwc0, pwc1, pwc2, sts1, sts2, epinfo, txf, rxf;
 	struct mtu3_state *u = &g_mtu3;
 	vm_offset_t u2phy;
@@ -1028,8 +1212,16 @@ darwin_mtu3_usb_init(void)
 	if (darwin_board()->soc == NULL || strcmp(darwin_board()->soc, "mt6899") != 0) {
 		return;
 	}
-	if (!PE_parse_boot_argn("usb_log", &ask, sizeof(ask)) || ask == 0) {
+	(void)PE_parse_boot_argn("usbmux", &mux_ask, sizeof(mux_ask));
+	(void)PE_parse_boot_argn("usb_log", &ask, sizeof(ask));
+	if (mux_ask == 0 && ask == 0) {
 		return;
+	}
+	u->usbmux_mode = (mux_ask != 0);
+	if (u->usbmux_mode) {
+		g_lmux_tx_grp = lck_grp_alloc_init("klee lmux tx", LCK_GRP_ATTR_NULL);
+		g_lmux_tx_lock = lck_mtx_alloc_init(g_lmux_tx_grp, LCK_ATTR_NULL);
+		klee_usbmux_init();
 	}
 	(void)PE_parse_boot_argn("usb_hold", &hold_s, sizeof(hold_s));
 

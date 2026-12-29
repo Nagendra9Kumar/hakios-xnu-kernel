@@ -1,6 +1,6 @@
 /*
  * The graphics accelerator's service (IOAcceleratorES, "sgx"), which CoreAnimation waits for before it looks for a GPU, and which
- * with boot-arg metal=1 names Arcturus Engine's Metal plug-in to every process that asks Metal for a device.
+ * with boot-arg metal=1 names our Metal plug-in (kAcceleratorPluginName / kAcceleratorPluginClassName) to every process that asks Metal for a device.
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -118,7 +118,7 @@ IOAcceleratorES::setProperties(OSObject * properties)
 		OSString * value = OSDynamicCast(OSString, dict->getObject(key));
 
 		if (value == NULL) {
-			IOLog("IOAcceleratorES: refusing \"%s\" from %s: ArcturusEngine reads it as a CFString\n",
+			IOLog("IOAcceleratorES: refusing \"%s\" from %s: Metal reads it as a CFString\n",
 			    key->getCStringNoCopy(), who);
 			keys->release();
 			return kIOReturnBadArgument;
@@ -173,16 +173,16 @@ MiniIOAcceleratorStart(IOService * provider)
 	gAcceleratorTakesProperties = hasMetal || hasArcturus;
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
 		accelerator->setName("sgx");
-		accelerator->setProperty("ArcturusEngineVersion", "2.0-arcturus");
-		accelerator->setProperty("ArcturusRenderer", renderer);
+		accelerator->setProperty("HakiosMetalRenderer", renderer);
 		/* (before registerService: whoever finds the service finds it with them) */
 		if (gAcceleratorTakesProperties) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
 			/* the first line to look for in the log of such a boot */
-			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (%s); "
+			IOLog("HakiosMetal: %s=%u: bound %s via %s.bundle (%s); "
 			    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
-			    hasArcturus ? "arcturus" : "metal", metal, renderer);
+			    hasArcturus ? "arcturus" : "metal", metal,
+			    kAcceleratorPluginClassName, kAcceleratorPluginName, renderer);
 		}
 		accelerator->registerService();
 	}

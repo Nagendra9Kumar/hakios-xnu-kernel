@@ -1,18 +1,23 @@
 /*
- * MediaTek MT6899 Mali-G720 MC8 (0x13000000, CSF v3.6) bare-metal XNU bring-up driver.
+ * MediaTek MT6899 Mali-G720 MC8 (0x13000000, GPU_ID 0xc8700010, CSF v3.6) driver
+ * combining MT6899's GPUEB IPI power/reset/FW bring-up with hackios-lynx-27.2's
+ * Panthor-CSF kernel backend (multi-VM, outer-shareable PTE_SH_OS, CMD_FLUSH_L2_LSC,
+ * kernel-managed growing TILER_HEAP, CSG slot/group/queue scheduler, single HEAP_SET).
  *
- * Boot-args:
- *   mali_boot=1   power on via GPUEB IPI, soft-reset, power L2, map mali_csffw.bin into
- *                 AArch64 4KB LPAE AS0, boot CSF v3.6 MCU, verify GLB_VERSION & GLB_PING ACK.
+ * SPDX-License-Identifier: MIT
  */
 #ifndef _DARWIN_MALI_MT6899_H
 #define _DARWIN_MALI_MT6899_H
 
+#include <kern/clock.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/libkern.h>
 #include <mach/vm_param.h>
 #include <machine/machine_routines.h>
+#include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 
@@ -22,21 +27,20 @@
 #include "log.h"
 #include "time.h"
 
+extern vm_offset_t phystokv(uint64_t pa);
+extern void klee_gpu_start(void);
+
 /* MT6899 Mali-G720 + GPUEB addresses */
 #define MALI_PHYS               0x13000000ULL
-#define MALI_SIZE               0x100000u   /* covers regs + LATEST_FLUSH_ID + DB0 */
-#define GPUEB_PWR_CON_PHYS      0x1c001f04ULL
+#define MALI_SIZE               0x100000u
 #define GPUEB_GPR_PHYS          0x13c4fd1cULL
 #define GPUEB_MBOX_CTL_PHYS     0x13c62000ULL
 #define GPUEB_MBOX_MEM_PHYS     0x13c4fd80ULL
 
-/* Panthor register offsets (panthor_regs.h) */
+/* Panthor register offsets */
 #define M_GPU_ID                0x000u
 #define M_L2_FEATURES           0x004u
-#define M_TILER_FEATURES        0x00cu
-#define M_MEM_FEATURES          0x010u
 #define M_MMU_FEATURES          0x014u
-#define M_AS_PRESENT            0x018u
 #define M_CSF_ID                0x01cu
 #define M_GPU_INT_RAWSTAT       0x020u
 #define M_GPU_INT_CLEAR         0x024u
@@ -63,85 +67,207 @@
 #define M_JOB_INT_RAWSTAT       0x1000u
 #define M_JOB_INT_CLEAR         0x1004u
 #define M_JOB_INT_MASK          0x1008u
-#define M_JOB_INT_STAT          0x100cu
 #define M_MMU_INT_RAWSTAT       0x2000u
 #define M_MMU_INT_CLEAR         0x2004u
 #define M_MMU_INT_MASK          0x2008u
-
-#define M_AS_BASE(as)           (0x2400u + ((uint32_t)(as) << 6))
-#define M_AS_TRANSTAB_LO(as)    (M_AS_BASE(as) + 0x00u)
-#define M_AS_TRANSTAB_HI(as)    (M_AS_BASE(as) + 0x04u)
-#define M_AS_MEMATTR_LO(as)     (M_AS_BASE(as) + 0x08u)
-#define M_AS_MEMATTR_HI(as)     (M_AS_BASE(as) + 0x0cu)
-#define M_AS_COMMAND(as)        (M_AS_BASE(as) + 0x18u)
-#define M_AS_FAULTSTATUS(as)    (M_AS_BASE(as) + 0x1cu)
-#define M_AS_FAULTADDR_LO(as)   (M_AS_BASE(as) + 0x20u)
-#define M_AS_FAULTADDR_HI(as)   (M_AS_BASE(as) + 0x24u)
-#define M_AS_STATUS(as)         (M_AS_BASE(as) + 0x28u)
-#define M_AS_TRANSCFG_LO(as)    (M_AS_BASE(as) + 0x30u)
-#define M_AS_TRANSCFG_HI(as)    (M_AS_BASE(as) + 0x34u)
-
+#define M_AS0                   0x2400u
+#define M_AS_TRANSTAB           0x00u
+#define M_AS_MEMATTR            0x08u
+#define M_AS_LOCKADDR           0x10u
+#define M_AS_COMMAND            0x18u
+#define M_AS_FAULTSTATUS        0x1cu
+#define M_AS_FAULTADDRESS       0x20u
+#define M_AS_STATUS             0x28u
+#define M_AS_TRANSCFG           0x30u
 #define M_CSF_DOORBELL(i)       (0x80000u + ((uint32_t)(i) * 0x10000u))
 
-/* GPU command / irq bits */
-#define M_GPU_SOFT_RESET        ((1u << 0) | (1u << 8))
+/* Commands & IRQ bits (from hackios-lynx-27.2/drivers/board/lynx_mali.c) */
+#define M_GPU_SOFT_RESET        0x101u
+#define M_CMD_FLUSH_L2_LSC      0x23304u
 #define M_IRQ_RESET_COMPLETED   (1u << 8)
-#define M_IRQ_POWER_CHANGED_ALL (1u << 10)
+#define M_IRQ_CLEAN_CACHES_DONE (1u << 17)
 #define M_JOB_INT_GLOBAL_IF     (1u << 31)
-#define M_MCU_CTL_ENABLE        1u
-#define M_MCU_CTL_AUTO          2u
-#define M_AS_CMD_UPDATE         1u
-#define M_AS_CMD_FLUSH_MEM      5u
 #define M_COH_NONE              31u
+#define M_AS_CMD_UPDATE         1u
+#define M_AS_CMD_LOCK           2u
+#define M_AS_CMD_UNLOCK         3u
+#define M_AS_STATUS_ACTIVE      1u
+#define M_MCU_CTL_DISABLE       0u
+#define M_MCU_CTL_AUTO          2u
+#define M_MCU_ENABLED           1u
 
-/* CSF FW binary header & section flags (panthor_fw.c) */
+/* Exact Lynx MMU page attributes (PTE_SH_OS = outer shareable!) */
+#define M_GPU_PAGE              4096u
+#define M_MEMATTR_TABLE         0x00084c8d888d8f88ULL
+#define M_ATTR_CACHED           0ULL
+#define M_ATTR_NON_CACHEABLE    5ULL
+#define M_ATTR_SHARED           6ULL
+#define M_TRANSCFG_VALUE        (6ULL | (2ULL << 24) | (1ULL << 30))
+#define M_TRANSCFG_UNMAPPED     1ULL
+#define M_PTE_VALID             3ULL
+#define M_PTE_AF                (1ULL << 10)
+#define M_PTE_RW                (1ULL << 6)
+#define M_PTE_RO                (3ULL << 6)
+#define M_PTE_NX                (1ULL << 54)
+#define M_PTE_SH_OS             (2ULL << 8)
+#define M_PTE_ADDR              0x000000fffffff000ULL
+
+/* CSF firmware header flags */
 #define M_FW_MAGIC              0xc3f13a6eu
-#define M_FW_RD                 (1u << 0)
 #define M_FW_WR                 (1u << 1)
 #define M_FW_EX                 (1u << 2)
-#define M_FW_CM_MASK            (3u << 3)
-#define M_FW_CM_NONE            (0u << 3)
-#define M_FW_CM_CACHED          (1u << 3)
-#define M_FW_CM_UC_COH          (2u << 3)
-#define M_FW_CM_CACHED_COH      (3u << 3)
+#define M_FW_CACHE(f)           (((f) >> 3) & 3u)
 #define M_FW_PROT               (1u << 5)
 #define M_FW_SHARED             (1u << 30)
-#define M_FW_ZERO               (1u << 31)
 
-/* Global interface req/ack bits */
-#define M_GLB_CFG_PROGRESS_TMR  (1u << 1)
-#define M_GLB_CFG_ALLOC_EN      (1u << 2)
-#define M_GLB_CFG_POWEROFF_TMR  (1u << 3)
-#define M_GLB_PING              (1u << 8)
-#define M_GLB_IDLE_EN           (1u << 10)
-#define M_GLB_IDLE              (1u << 26)
+/* CSF global / group / stream interface offsets */
+#define M_GLB_INPUT_VA_W        2u
+#define M_GLB_OUTPUT_VA_W       3u
+#define M_GLB_GROUP_NUM_W       4u
+#define M_GLB_GROUP_STRIDE_W    5u
+#define M_GROUP_CONTROL_0       0x1000u
+#define M_GLB_DB_REQ            0x08u
+#define M_GLB_DB_ACK            0x08u
+#define M_GLB_REQ_CFG_ALLOC_EN  (1u << 2)
+#define M_GLB_REQ_PING          (1u << 8)
+#define M_GROUP_INPUT_VA        0x04u
+#define M_GROUP_OUTPUT_VA       0x08u
+#define M_GROUP_SUSPEND_SIZE    0x0cu
+#define M_GROUP_STREAM_NUM      0x14u
+#define M_GROUP_STREAM_STRIDE   0x18u
+#define M_STREAM_CONTROL_0      0x40u
+#define M_CSG_REQ               0x00u
+#define M_CSG_ACK               0x00u
+#define M_CSG_ACK_IRQ_MASK      0x04u
+#define M_CSG_DB_REQ            0x08u
+#define M_CSG_DB_ACK            0x08u
+#define M_CSG_IRQ_REQ           0x0cu
+#define M_CSG_IRQ_ACK           0x0cu
+#define M_CSG_ALLOW_COMPUTE_LO  0x20u
+#define M_CSG_ALLOW_COMPUTE_HI  0x24u
+#define M_CSG_ALLOW_FRAGMENT_LO 0x28u
+#define M_CSG_ALLOW_FRAGMENT_HI 0x2cu
+#define M_CSG_ALLOW_OTHER       0x30u
+#define M_CSG_EP_REQ_LO         0x34u
+#define M_CSG_EP_REQ_HI         0x38u
+#define M_CSG_SUSPEND_BUF_LO    0x40u
+#define M_CSG_SUSPEND_BUF_HI    0x44u
+#define M_CSG_CONFIG            0x50u
+#define M_CSG_REQ_EP_CFG        (1u << 4)
+#define M_CSG_REQ_IDLE          (1u << 29)
+#define M_CSG_STATE_START       1u
+#define M_STREAM_FEATURES       0x00u
+#define M_STREAM_INPUT_VA       0x04u
+#define M_STREAM_OUTPUT_VA      0x08u
+#define M_CS_REQ                0x00u
+#define M_CS_ACK                0x00u
+#define M_CS_CONFIG             0x04u
+#define M_CS_ACK_IRQ_MASK       0x0cu
+#define M_CS_BASE_LO            0x10u
+#define M_CS_BASE_HI            0x14u
+#define M_CS_SIZE               0x18u
+#define M_CS_HEAP_START         0x20u
+#define M_CS_HEAP_END           0x28u
+#define M_CS_USER_INPUT_LO      0x30u
+#define M_CS_USER_INPUT_HI      0x34u
+#define M_CS_USER_OUTPUT_LO     0x38u
+#define M_CS_USER_OUTPUT_HI     0x3cu
+#define M_CS_FAULT              0x80u
+#define M_CS_FATAL              0x84u
+#define M_CS_HEAP_ADDRESS       0xd0u
+#define M_CS_STATE_START        1u
+#define M_CS_REQ_IDLE_BITS      ((1u << 8) | (1u << 10) | (1u << 12))
+#define M_CS_TILER_OOM          (1u << 26)
+#define M_CS_FAULT_BIT          (1u << 30)
+#define M_CS_FATAL_BIT          (1u << 31)
+#define M_CS_INSERT             0x00u
+#define M_CS_ACTIVE             0x08u
 
-/* 4 KB LPAE stage-1 page table pool (simple bump allocator from 16 KB XNU pages) */
-struct mali_pt_pool {
-	vm_offset_t slab_va;
-	uint64_t    slab_pa;
-	uint32_t    used_4k;
-	uint32_t    total_4k;
+/* Lynx multi-VM / slot / queue / heap capacities */
+#define M_MAX_VMS               48u
+#define M_MAX_GROUPS            48u
+#define M_MAX_QUEUES            4u
+#define M_MAX_HEAPS             48u
+#define M_MAX_HEAP_CHUNKS       64u
+#define M_HEAP_INITIAL_BYTES    (64u << 20)
+#define M_CSG_SLOTS             8u
+#define M_AS_SLOTS              8u
+#define M_LOST_RANGES           16u
+#define M_KVM_BASE              0x0000100000000000ULL
+#define M_MCU_POOL_SIZE         0x000c0000u
+
+/* Exported to KleeGPU.cpp */
+int mali_irq_event = 0;
+
+static vm_offset_t ml_regs;
+static uint32_t ml_shared_va_gpu, ml_shared_size;
+static vm_offset_t ml_shared_kva;
+static uint32_t *ml_glb_ctl;
+static volatile uint32_t *ml_glb_in, *ml_glb_out;
+static uint32_t ml_mcu_base, ml_mcu_next;
+static vm_offset_t ml_mcu_pool;
+static uint64_t *ml_as0_root;
+static uint64_t *ml_table_pool_va;
+static vm_size_t ml_table_left;
+static uint64_t *ml_table_free;
+static bool ml_kept;
+static uint64_t ml_flush_stamp;
+static uint64_t ml_gpu_bytes;
+static uint32_t ml_shader_present, ml_tiler_present;
+static uint32_t ml_va_bits = 48;
+
+static struct { uint64_t va; vm_size_t size; vm_offset_t kva; } ml_regions[24];
+static unsigned ml_region_count;
+
+struct ml_vm {
+	bool used, flush_pending;
+	unsigned as;
+	uint64_t *root, kernel_next, flushed, last_used;
+};
+struct ml_lost { uint64_t after, upto; };
+struct ml_queue {
+	vm_offset_t ring;
+	uint64_t ring_va, insert, submitted, seen, seqno_va;
+	uint32_t ring_size;
+	volatile uint64_t *seqno;
+	volatile uint32_t *user_in, *user_out;
+	struct ml_lost lost[M_LOST_RANGES];
+	unsigned lost_next;
+};
+struct ml_group {
+	bool used;
+	int slot;
+	unsigned vm, queues, restarts;
+	uint8_t priority;
+	uint64_t last_used;
+	struct ml_queue q[M_MAX_QUEUES];
+};
+struct ml_slot {
+	bool made;
+	uint32_t suspend_va, user_va[M_MAX_QUEUES];
+	vm_offset_t user[M_MAX_QUEUES];
+};
+struct ml_heap {
+	bool used, told;
+	unsigned vm, chunks, max_chunks, at_most;
+	uint32_t chunk_size;
+	uint64_t ctx_va, chunk_va[M_MAX_HEAP_CHUNKS];
+	vm_offset_t ctx, chunk[M_MAX_HEAP_CHUNKS];
 };
 
-struct mali_state {
-	vm_offset_t regs;
-	uint64_t    l0_pa;
-	uint64_t   *l0_va;
-	struct mali_pt_pool pt;
-	vm_offset_t shared_va;
-	uint32_t    shared_gpu_va;
-	uint32_t    shared_size;
-	uint32_t    glb_in_off;
-	uint32_t    glb_out_off;
-	uint32_t    shader_present;
-	bool        fw_booted;
-};
+static struct ml_vm ml_vms[M_MAX_VMS];
+static unsigned ml_as_vm[M_AS_SLOTS];
+static struct ml_group ml_groups[M_MAX_GROUPS];
+static struct ml_slot ml_slots[M_CSG_SLOTS];
+static unsigned ml_slot_group[M_CSG_SLOTS];
+static bool ml_slot_idle[M_CSG_SLOTS];
+static struct ml_heap ml_heaps[M_MAX_HEAPS];
 
-static struct mali_state g_mali;
+static char g_mali_log[16384];
+static uint32_t g_mali_log_len;
 
 static void __printflike(1, 2)
-mali_say(const char *fmt, ...)
+ml_say(const char *fmt, ...)
 {
 	char buf[256];
 	va_list ap;
@@ -152,7 +278,6 @@ mali_say(const char *fmt, ...)
 	va_end(ap);
 	if (n > 0) {
 		uint32_t cp = ((uint32_t)n >= sizeof(buf)) ? ((uint32_t)sizeof(buf) - 1u) : (uint32_t)n;
-
 		loader_log_line(buf);
 		if (ml_get_interrupts_enabled()) {
 			printf("%s", buf);
@@ -164,232 +289,1046 @@ mali_say(const char *fmt, ...)
 		}
 	}
 }
-#define darwin_say mali_say
 
-static inline uint32_t
-mali_rd(vm_offset_t base, uint32_t off)
+static inline uint32_t ml_rd(uint32_t off) { return *(volatile uint32_t *)(ml_regs + off); }
+static inline uint64_t ml_rd64(uint32_t off) { return (uint64_t)ml_rd(off) | ((uint64_t)ml_rd(off + 4u) << 32); }
+static inline void ml_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(ml_regs + off) = v; __asm__ volatile("dsb sy" ::: "memory"); }
+static inline void ml_wr64(uint32_t off, uint64_t v) { ml_wr(off, (uint32_t)v); ml_wr(off + 4u, (uint32_t)(v >> 32)); }
+
+static void
+ml_to_gpu(const volatile void *p, size_t len)
 {
-	return *(volatile uint32_t *)(base + off);
+	vm_offset_t s = (vm_offset_t)p & ~(vm_offset_t)63;
+	vm_offset_t e = ((vm_offset_t)p + len + 63) & ~(vm_offset_t)63;
+	__asm__ volatile("dsb sy" ::: "memory");
+	FlushPoC_DcacheRegion(s, (size_t)(e - s));
+	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static inline void
-mali_wr(vm_offset_t base, uint32_t off, uint32_t val)
+static void
+ml_from_gpu(const volatile void *p, size_t len)
 {
-	*(volatile uint32_t *)(base + off) = val;
+	vm_offset_t s = (vm_offset_t)p & ~(vm_offset_t)63;
+	vm_offset_t e = ((vm_offset_t)p + len + 63) & ~(vm_offset_t)63;
+	__asm__ volatile("dsb sy" ::: "memory");
+	FlushPoC_DcacheRegion(s, (size_t)(e - s));
+	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 static bool
-mali_alloc_zero(size_t size, vm_offset_t *out_va)
+ml_wait_for(uint32_t off, uint32_t mask, uint32_t want, unsigned max_us)
+{
+	for (unsigned t = 0; t < max_us; t += 10) {
+		if ((ml_rd(off) & mask) == want) return true;
+		delay_for_interval(10, NSEC_PER_USEC);
+	}
+	return (ml_rd(off) & mask) == want;
+}
+
+static void
+ml_ring_db(unsigned n)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile uint32_t *)(ml_regs + M_CSF_DOORBELL(n)) = 1u;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void
+ml_flush_gpu(void)
+{
+	ml_wr(M_GPU_INT_CLEAR, M_IRQ_CLEAN_CACHES_DONE);
+	ml_wr(M_GPU_CMD, M_CMD_FLUSH_L2_LSC);
+	(void)ml_wait_for(M_GPU_INT_RAWSTAT, M_IRQ_CLEAN_CACHES_DONE, M_IRQ_CLEAN_CACHES_DONE, 100000);
+	ml_wr(M_GPU_INT_CLEAR, M_IRQ_CLEAN_CACHES_DONE);
+}
+
+static vm_offset_t
+ml_gpu_mem(vm_size_t size)
 {
 	vm_offset_t va = 0;
-
-	if (kmem_alloc(kernel_map, &va, round_page(size),
-	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		return false;
+	if (kmem_alloc(kernel_map, &va, round_page(size), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return 0;
 	}
-	*out_va = va;
+	os_atomic_add(&ml_gpu_bytes, (uint64_t)round_page(size), relaxed);
+	return va;
+}
+
+static uint64_t *
+ml_new_table(void)
+{
+	uint64_t *t;
+	if (ml_table_free != NULL) {
+		t = ml_table_free;
+		ml_table_free = (uint64_t *)(uintptr_t)t[0];
+		bzero(t, M_GPU_PAGE);
+		return t;
+	}
+	if (ml_table_left < M_GPU_PAGE) {
+		vm_offset_t p = ml_gpu_mem(PAGE_SIZE);
+		if (p == 0) return NULL;
+		ml_table_pool_va = (uint64_t *)p;
+		ml_table_left = PAGE_SIZE;
+	}
+	t = ml_table_pool_va;
+	ml_table_pool_va += M_GPU_PAGE / 8u;
+	ml_table_left -= M_GPU_PAGE;
+	return t;
+}
+
+static void
+ml_free_tables(uint64_t *tbl, int level)
+{
+	if (tbl == NULL) return;
+	if (level < 3) {
+		for (unsigned i = 0; i < 512; i++) {
+			if ((tbl[i] & 3ULL) != 0) {
+				ml_free_tables((uint64_t *)phystokv(tbl[i] & M_PTE_ADDR), level + 1);
+			}
+		}
+	}
+	tbl[0] = (uint64_t)(uintptr_t)ml_table_free;
+	ml_table_free = tbl;
+}
+
+static bool
+ml_map_page_in(uint64_t *root, uint64_t va, uint64_t phys, uint64_t attr)
+{
+	uint64_t *tbl = root;
+	for (int level = 0; level < 3; level++) {
+		uint64_t *ent = &tbl[(va >> (39 - 9 * level)) & 511];
+		if ((*ent & 3ULL) == 0) {
+			uint64_t *next = ml_new_table();
+			if (next == NULL) return false;
+			ml_to_gpu(next, M_GPU_PAGE);
+			*ent = (kvtophys((vm_offset_t)next) & M_PTE_ADDR) | M_PTE_VALID;
+			ml_to_gpu(ent, 8);
+		}
+		tbl = (uint64_t *)phystokv(*ent & M_PTE_ADDR);
+	}
+	uint64_t *leaf = &tbl[(va >> 12) & 511];
+	*leaf = (phys & M_PTE_ADDR) | attr | M_PTE_SH_OS | M_PTE_AF | M_PTE_VALID;
+	ml_to_gpu(leaf, 8);
 	return true;
 }
 
-static uint64_t *
-mali_pt_alloc_4k(struct mali_pt_pool *p, uint64_t *out_pa)
-{
-	uint32_t idx;
-	vm_offset_t va;
-
-	if (p->used_4k >= p->total_4k) {
-		vm_offset_t slab = 0;
-
-		if (!mali_alloc_zero(PAGE_SIZE, &slab)) {
-			return NULL;
-		}
-		p->slab_va = slab;
-		p->slab_pa = kvtophys(slab);
-		p->used_4k = 0;
-		p->total_4k = (uint32_t)(PAGE_SIZE / 4096u);
-	}
-	idx = p->used_4k++;
-	va = p->slab_va + (vm_offset_t)idx * 4096u;
-	*out_pa = p->slab_pa + (uint64_t)idx * 4096u;
-	return (uint64_t *)va;
-}
-
-/* Flush both CPU D-cache to PoC (for non-coherent GPU) */
 static void
-mali_flush_poc(vm_offset_t va, size_t len)
+ml_unmap_page_in(uint64_t *root, uint64_t va)
 {
-	__asm__ volatile("dsb sy" ::: "memory");
-	FlushPoC_DcacheRegion(va, len);
-	__asm__ volatile("dsb sy" ::: "memory");
-}
-
-static bool
-mali_map_4k(struct mali_state *m, uint64_t gva, uint64_t pa, bool wr, bool ex, bool cached)
-{
-	uint64_t *tbl = m->l0_va;
-	uint64_t tbl_pa = m->l0_pa;
-	uint32_t l;
-
-	/* 48-bit VA: L0[47:39], L1[38:30], L2[29:21], L3[20:12] */
-	for (l = 0; l < 3; l++) {
-		uint32_t shift = 39u - l * 9u;
-		uint32_t idx = (uint32_t)((gva >> shift) & 0x1ffu);
-		uint64_t ent = tbl[idx];
-		uint64_t next_pa;
-		uint64_t *next_va;
-
-		if (ent & 1ULL) {
-			/* Look up virtual address via static? Actually we track small tables via direct mapping */
-			next_pa = ent & 0x0000fffffffff000ULL;
-			/* For kernel slab pages we keep a linear cache below */
-			(void)next_pa;
-			return false; /* overridden by cached-node version below */
-		}
-		next_va = mali_pt_alloc_4k(&m->pt, &next_pa);
-		if (next_va == NULL) {
-			return false;
-		}
-		tbl[idx] = (next_pa & 0x0000fffffffff000ULL) | 0x3ULL;
-		mali_flush_poc((vm_offset_t)&tbl[idx], 8);
-		tbl = next_va;
-		tbl_pa = next_pa;
-		(void)tbl_pa;
+	uint64_t *tbl = root;
+	for (int level = 0; level < 3; level++) {
+		uint64_t ent = tbl[(va >> (39 - 9 * level)) & 511];
+		if ((ent & 3ULL) == 0) return;
+		tbl = (uint64_t *)phystokv(ent & M_PTE_ADDR);
 	}
-	(void)wr; (void)ex; (void)cached;
-	return false;
+	uint64_t *leaf = &tbl[(va >> 12) & 511];
+	*leaf = 0;
+	ml_to_gpu(leaf, 8);
 }
 
-/* Simple small PT table directory (handles up to 64 4KB page tables = plenty for 64MB FW space!) */
-#define MALI_MAX_PTS 64u
-struct mali_pt_dir {
-	uint64_t  pa[MALI_MAX_PTS];
-	uint64_t *va[MALI_MAX_PTS];
-	uint32_t  count;
-};
-static struct mali_pt_dir g_mali_ptd;
-
-static uint64_t *
-mali_pt_lookup_va(uint64_t pa)
+static uint64_t
+ml_transcfg_val(void)
 {
-	for (uint32_t i = 0; i < g_mali_ptd.count; i++) {
-		if (g_mali_ptd.pa[i] == pa) {
-			return g_mali_ptd.va[i];
+	return M_TRANSCFG_VALUE | ((uint64_t)(55u - ml_va_bits) << 6);
+}
+
+static void
+ml_as_program(unsigned as, uint64_t *root)
+{
+	uint32_t base = M_AS0 + as * 0x40u;
+	ml_flush_gpu();
+	(void)ml_wait_for(base + M_AS_STATUS, M_AS_STATUS_ACTIVE, 0, 100000);
+	ml_wr64(base + M_AS_TRANSCFG, ml_transcfg_val());
+	ml_wr64(base + M_AS_TRANSTAB, kvtophys((vm_offset_t)root));
+	ml_wr64(base + M_AS_MEMATTR, M_MEMATTR_TABLE);
+	ml_wr(base + M_AS_COMMAND, M_AS_CMD_UPDATE);
+	(void)ml_wait_for(base + M_AS_STATUS, M_AS_STATUS_ACTIVE, 0, 100000);
+	ml_wr64(base + M_AS_LOCKADDR, 47ULL);
+	ml_wr(base + M_AS_COMMAND, M_AS_CMD_LOCK);
+	(void)ml_wait_for(base + M_AS_STATUS, M_AS_STATUS_ACTIVE, 0, 100000);
+	ml_flush_gpu();
+	ml_wr(base + M_AS_COMMAND, M_AS_CMD_UNLOCK);
+	(void)ml_wait_for(base + M_AS_STATUS, M_AS_STATUS_ACTIVE, 0, 100000);
+}
+
+static void
+ml_as_off(unsigned as)
+{
+	uint32_t base = M_AS0 + as * 0x40u;
+	(void)ml_wait_for(base + M_AS_STATUS, M_AS_STATUS_ACTIVE, 0, 100000);
+	ml_wr64(base + M_AS_LOCKADDR, 47ULL);
+	ml_wr(base + M_AS_COMMAND, M_AS_CMD_LOCK);
+	(void)ml_wait_for(base + M_AS_STATUS, M_AS_STATUS_ACTIVE, 0, 100000);
+	ml_flush_gpu();
+	ml_wr64(base + M_AS_TRANSTAB, 0);
+	ml_wr64(base + M_AS_MEMATTR, 0);
+	ml_wr64(base + M_AS_TRANSCFG, M_TRANSCFG_UNMAPPED);
+	ml_wr(base + M_AS_COMMAND, M_AS_CMD_UPDATE);
+	(void)ml_wait_for(base + M_AS_STATUS, M_AS_STATUS_ACTIVE, 0, 100000);
+	ml_wr(base + M_AS_COMMAND, M_AS_CMD_UNLOCK);
+	(void)ml_wait_for(base + M_AS_STATUS, M_AS_STATUS_ACTIVE, 0, 100000);
+}
+
+static void
+ml_as_update(unsigned vm)
+{
+	if (vm == 0) {
+		ml_as_program(0, ml_as0_root);
+	} else if (vm < M_MAX_VMS && ml_vms[vm].as != 0) {
+		ml_as_program(ml_vms[vm].as, ml_vms[vm].root);
+		ml_vms[vm].flushed = ++ml_flush_stamp;
+	}
+}
+
+static void
+ml_remember(uint64_t va, vm_size_t size, vm_offset_t kva)
+{
+	if (ml_region_count < 24) {
+		ml_regions[ml_region_count].va = va;
+		ml_regions[ml_region_count].size = size;
+		ml_regions[ml_region_count].kva = kva;
+		ml_region_count++;
+	}
+}
+
+static void *
+ml_kaddr(uint64_t va)
+{
+	for (unsigned i = 0; i < ml_region_count; i++) {
+		if (va >= ml_regions[i].va && va - ml_regions[i].va < ml_regions[i].size) {
+			return (void *)(ml_regions[i].kva + (va - ml_regions[i].va));
 		}
 	}
 	return NULL;
 }
 
-static uint64_t *
-mali_pt_new_tbl(struct mali_state *m, uint64_t *out_pa)
+static bool
+ml_acked(volatile uint32_t *in, volatile uint32_t *out, uint32_t mask, unsigned max_ms)
 {
-	uint64_t pa = 0;
-	uint64_t *va;
+	for (unsigned t = 0; t <= max_ms; t++) {
+		ml_from_gpu(out, 4);
+		if ((*out & mask) == (*in & mask)) return true;
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	return false;
+}
 
-	if (g_mali_ptd.count >= MALI_MAX_PTS) {
-		return NULL;
+static void
+ml_group_blocks(unsigned s, volatile uint32_t **in, volatile uint32_t **out, uint32_t **gc_out)
+{
+	uint32_t *gc = ml_glb_ctl + (M_GROUP_CONTROL_0 + s * ml_glb_ctl[M_GLB_GROUP_STRIDE_W]) / 4u;
+	*gc_out = gc;
+	*in = (volatile uint32_t *)ml_kaddr(gc[M_GROUP_INPUT_VA / 4u]);
+	*out = (volatile uint32_t *)ml_kaddr(gc[M_GROUP_OUTPUT_VA / 4u]);
+}
+
+static void
+ml_stream_blocks(uint32_t *gc, unsigned q, volatile uint32_t **in, volatile uint32_t **out)
+{
+	uint32_t *sc = gc + (M_STREAM_CONTROL_0 + q * gc[M_GROUP_STREAM_STRIDE / 4u]) / 4u;
+	*in = (volatile uint32_t *)ml_kaddr(sc[M_STREAM_INPUT_VA / 4u]);
+	*out = (volatile uint32_t *)ml_kaddr(sc[M_STREAM_OUTPUT_VA / 4u]);
+}
+
+/* ---- Lynx exported API (called by KleeGPU.cpp) ---- */
+
+bool mt6899_mali_ready(void) { return ml_kept && ml_rd(M_MCU_STATUS) == M_MCU_ENABLED; }
+uint64_t mt6899_mali_kernel_bytes(void) { return os_atomic_load(&ml_gpu_bytes, relaxed); }
+
+int mt6899_mali_vm_new(void)
+{
+	for (unsigned i = 1; i < M_MAX_VMS; i++) {
+		if (!ml_vms[i].used) {
+			ml_vms[i].root = ml_new_table();
+			if (ml_vms[i].root == NULL) return -1;
+			ml_to_gpu(ml_vms[i].root, M_GPU_PAGE);
+			ml_vms[i].used = true;
+			ml_vms[i].kernel_next = M_KVM_BASE;
+			ml_vms[i].as = 0;
+			ml_vms[i].flush_pending = false;
+			ml_vms[i].flushed = ++ml_flush_stamp;
+			ml_vms[i].last_used = mach_absolute_time();
+			return (int)i;
+		}
 	}
-	va = mali_pt_alloc_4k(&m->pt, &pa);
-	if (va == NULL) {
-		return NULL;
+	return -1;
+}
+
+void mt6899_mali_vm_free(int vm)
+{
+	if (vm > 0 && vm < (int)M_MAX_VMS && ml_vms[vm].used) {
+		if (ml_vms[vm].as != 0) {
+			ml_as_off(ml_vms[vm].as);
+			ml_as_vm[ml_vms[vm].as] = 0;
+			ml_vms[vm].as = 0;
+		}
+		ml_vms[vm].used = false;
+		ml_free_tables(ml_vms[vm].root, 0);
+		ml_vms[vm].root = NULL;
 	}
-	mali_flush_poc((vm_offset_t)va, 4096);
-	g_mali_ptd.pa[g_mali_ptd.count] = pa;
-	g_mali_ptd.va[g_mali_ptd.count] = va;
-	g_mali_ptd.count++;
-	*out_pa = pa;
-	return va;
+}
+
+bool mt6899_mali_vm_map(int vm, uint64_t va, uint64_t phys, uint32_t flags)
+{
+	uint64_t attr = (flags & 1u) ? M_PTE_RO : M_PTE_RW;
+	if (vm <= 0 || vm >= (int)M_MAX_VMS || !ml_vms[vm].used || (va & (M_GPU_PAGE - 1)) || va >= M_KVM_BASE) {
+		return false;
+	}
+	if (flags & 2u) attr |= M_PTE_NX;
+	attr |= (uint64_t)((flags & 4u) ? M_ATTR_NON_CACHEABLE : M_ATTR_CACHED) << 2;
+	return ml_map_page_in(ml_vms[vm].root, va, phys, attr);
+}
+
+void mt6899_mali_vm_unmap(int vm, uint64_t va, uint64_t size)
+{
+	if (vm <= 0 || vm >= (int)M_MAX_VMS || !ml_vms[vm].used) return;
+	for (uint64_t off = 0; off < size; off += M_GPU_PAGE) {
+		ml_unmap_page_in(ml_vms[vm].root, va + off);
+	}
+}
+
+void mt6899_mali_vm_flush(int vm)
+{
+	if (vm > 0 && vm < (int)M_MAX_VMS && ml_vms[vm].used) {
+		ml_as_update((unsigned)vm);
+		ml_vms[vm].flush_pending = false;
+	}
+}
+
+int mt6899_mali_vm_unflushed(int vm, uint64_t *stamp_now)
+{
+	if (vm <= 0 || vm >= (int)M_MAX_VMS || !ml_vms[vm].used) return 0;
+	*stamp_now = ml_vms[vm].flushed;
+	return ml_vms[vm].as != 0 && ml_vms[vm].flush_pending;
+}
+
+int mt6899_mali_vm_stale(int vm, uint64_t stamp)
+{
+	return vm > 0 && vm < (int)M_MAX_VMS && ml_vms[vm].used && ml_vms[vm].as != 0 && ml_vms[vm].flushed == stamp;
+}
+
+void mt6899_mali_vm_flush_later(int vm)
+{
+	if (vm > 0 && vm < (int)M_MAX_VMS && ml_vms[vm].used) ml_vms[vm].flush_pending = true;
+}
+
+static vm_offset_t
+ml_vm_kregion(unsigned vm, vm_size_t size, uint64_t *va, bool exec)
+{
+	vm_offset_t mem = ml_gpu_mem(size);
+	if (mem == 0) return 0;
+	ml_to_gpu((void *)mem, round_page(size));
+	*va = ml_vms[vm].kernel_next;
+	for (vm_size_t off = 0; off < size; off += M_GPU_PAGE) {
+		if (!ml_map_page_in(ml_vms[vm].root, *va + off, kvtophys(mem + off),
+		    (exec ? M_PTE_RO : (M_PTE_RW | M_PTE_NX)) | (M_ATTR_CACHED << 2))) {
+			return 0;
+		}
+	}
+	ml_vms[vm].kernel_next += round_page(size) + PAGE_SIZE;
+	return mem;
+}
+
+static void
+ml_vm_kfree(unsigned vm, uint64_t va, vm_offset_t mem, vm_size_t size)
+{
+	if (mem == 0) return;
+	if (ml_vms[vm].used) {
+		for (vm_size_t off = 0; off < size; off += M_GPU_PAGE) {
+			ml_unmap_page_in(ml_vms[vm].root, va + off);
+		}
+		ml_as_update(vm);
+	}
+	kmem_free(kernel_map, mem, round_page(size));
+	os_atomic_sub(&ml_gpu_bytes, (uint64_t)round_page(size), relaxed);
+}
+
+void mt6899_mali_heap_free(int h)
+{
+	if (h < 0 || h >= (int)M_MAX_HEAPS || !ml_heaps[h].used) return;
+	for (unsigned i = 0; i < ml_heaps[h].chunks; i++) {
+		ml_vm_kfree(ml_heaps[h].vm, ml_heaps[h].chunk_va[i], ml_heaps[h].chunk[i], ml_heaps[h].chunk_size);
+	}
+	ml_vm_kfree(ml_heaps[h].vm, ml_heaps[h].ctx_va, ml_heaps[h].ctx, M_GPU_PAGE);
+	bzero(&ml_heaps[h], sizeof(ml_heaps[h]));
+}
+
+int mt6899_mali_heap_new(int vm, uint32_t chunk_size, uint32_t initial, uint32_t max_chunks, uint32_t in_flight,
+    uint64_t *ctx_va, uint64_t *first_chunk_va)
+{
+	int h;
+	if (vm <= 0 || vm >= (int)M_MAX_VMS || !ml_vms[vm].used || chunk_size < (128u << 10) ||
+	    chunk_size > (8u << 20) || (chunk_size & (chunk_size - 1)) != 0 || initial == 0 ||
+	    initial > max_chunks || in_flight == 0 || in_flight > 65535 || initial > M_MAX_HEAP_CHUNKS ||
+	    (uint64_t)initial * chunk_size > M_HEAP_INITIAL_BYTES) {
+		return -1;
+	}
+	for (h = 0; h < (int)M_MAX_HEAPS && ml_heaps[h].used; h++) {}
+	if (h == (int)M_MAX_HEAPS) return -1;
+	ml_heaps[h].used = true;
+	ml_heaps[h].vm = (unsigned)vm;
+	ml_heaps[h].chunk_size = chunk_size;
+	ml_heaps[h].max_chunks = max_chunks < M_MAX_HEAP_CHUNKS ? max_chunks : M_MAX_HEAP_CHUNKS;
+	ml_heaps[h].ctx = ml_vm_kregion((unsigned)vm, M_GPU_PAGE, &ml_heaps[h].ctx_va, false);
+	if (ml_heaps[h].ctx == 0) { mt6899_mali_heap_free(h); return -1; }
+	for (unsigned i = 0; i < initial; i++) {
+		ml_vms[vm].kernel_next = (ml_vms[vm].kernel_next + chunk_size - 1) & ~(uint64_t)(chunk_size - 1);
+		ml_heaps[h].chunk[i] = ml_vm_kregion((unsigned)vm, chunk_size, &ml_heaps[h].chunk_va[i], false);
+		if (ml_heaps[h].chunk[i] == 0) { mt6899_mali_heap_free(h); return -1; }
+		ml_heaps[h].chunks = i + 1;
+		uint64_t *hdr = (uint64_t *)ml_heaps[h].chunk[i];
+		hdr[0] = (i == 0) ? 0 : ((ml_heaps[h].chunk_va[i - 1] & ~0xfffULL) | (chunk_size >> 12));
+		ml_to_gpu(hdr, 64);
+	}
+	ml_as_update((unsigned)vm);
+	*ctx_va = ml_heaps[h].ctx_va;
+	*first_chunk_va = ml_heaps[h].chunk_va[initial - 1];
+	ml_say("mali: heap %d vm=%d ctx=%#llx %ux%uK first=%#llx\n",
+	    h, vm, (unsigned long long)*ctx_va, initial, chunk_size >> 10, (unsigned long long)*first_chunk_va);
+	return h;
+}
+
+static vm_offset_t
+ml_mcu_region(vm_size_t size, uint32_t *va)
+{
+	size = round_page(size);
+	if (ml_mcu_pool == 0 || ml_mcu_next + size > ml_mcu_base + M_MCU_POOL_SIZE) return 0;
+	vm_offset_t mem = ml_mcu_pool + (ml_mcu_next - ml_mcu_base);
+	bzero((void *)mem, size);
+	ml_to_gpu((void *)mem, size);
+	*va = ml_mcu_next;
+	ml_mcu_next += (uint32_t)size;
+	return mem;
 }
 
 static bool
-mali_mmu_map_page(struct mali_state *m, uint64_t gva, uint64_t pa,
-                  bool wr, bool ex, bool cached)
+ml_slot_make(unsigned s)
 {
-	uint64_t *tbl = m->l0_va;
-	uint32_t l, idx;
-	uint64_t attr;
-
-	for (l = 0; l < 3; l++) {
-		uint32_t shift = 39u - l * 9u;
-
-		idx = (uint32_t)((gva >> shift) & 0x1ffu);
-		if (tbl[idx] & 1ULL) {
-			uint64_t next_pa = tbl[idx] & 0x0000fffffffff000ULL;
-
-			tbl = mali_pt_lookup_va(next_pa);
-			if (tbl == NULL) {
-				return false;
-			}
-		} else {
-			uint64_t next_pa = 0;
-			uint64_t *next_va = mali_pt_new_tbl(m, &next_pa);
-
-			if (next_va == NULL) {
-				return false;
-			}
-			tbl[idx] = (next_pa & 0x0000fffffffff000ULL) | 0x3ULL;
-			mali_flush_poc((vm_offset_t)&tbl[idx], 8);
-			tbl = next_va;
-		}
+	volatile uint32_t *gin, *gout;
+	uint32_t *gc;
+	if (ml_slots[s].made) return true;
+	ml_group_blocks(s, &gin, &gout, &gc);
+	if (gin == NULL || gout == NULL || gc[M_GROUP_SUSPEND_SIZE / 4u] > 0x40000u ||
+	    ml_mcu_region(gc[M_GROUP_SUSPEND_SIZE / 4u], &ml_slots[s].suspend_va) == 0) {
+		return false;
 	}
-
-	idx = (uint32_t)((gva >> 12) & 0x1ffu);
-	/* Lower attributes: Valid+Page(3) | AttrIndx(0=WB, 1=NC) | AP(RO=2, RW=0 << 6) | SH(IS=3<<8 if WB else 0) | AF(1<<10) */
-	attr = 0x3ULL | (1ULL << 10);
-	if (cached) {
-		attr |= (0ULL << 2) | (3ULL << 8);
-	} else {
-		attr |= (1ULL << 2) | (0ULL << 8);
+	for (unsigned q = 0; q < M_MAX_QUEUES; q++) {
+		ml_slots[s].user[q] = ml_mcu_region(2 * M_GPU_PAGE, &ml_slots[s].user_va[q]);
+		if (ml_slots[s].user[q] == 0) return false;
 	}
-	/* AP[2:1]: bit7=RO, bit6=EL0 (always set EL0=0 for privileged MCU, or 1 for user) */
-	if (!wr) {
-		attr |= (1ULL << 7);
-	}
-	/* XN/PXN for non-executable */
-	if (!ex) {
-		attr |= (1ULL << 54) | (1ULL << 53);
-	}
-	tbl[idx] = (pa & 0x0000fffffffff000ULL) | attr;
-	mali_flush_poc((vm_offset_t)&tbl[idx], 8);
+	ml_slots[s].made = true;
 	return true;
 }
 
 static bool
-mali_gpueb_power_on(void)
+ml_slot_stop(unsigned s)
+{
+	volatile uint32_t *gin, *gout, *sin, *sout;
+	uint32_t *gc;
+	ml_group_blocks(s, &gin, &gout, &gc);
+	/* Stop streams first (live-verified on MT6899 CSF v3.6 so TERMINATE completes in 1 ms). */
+	for (unsigned q = 0; q < M_MAX_QUEUES && q < gc[M_GROUP_STREAM_NUM / 4u]; q++) {
+		ml_stream_blocks(gc, q, &sin, &sout);
+		if (sin != NULL) {
+			sin[M_CS_REQ / 4u] = 0u;
+			ml_to_gpu(sin, 64);
+		}
+	}
+	ml_from_gpu(gout, 64);
+	gin[M_CSG_REQ / 4u] = (gin[M_CSG_REQ / 4u] & ~7u);
+	ml_to_gpu(gin, 64);
+	ml_from_gpu(ml_glb_out, 64);
+	ml_glb_in[M_GLB_DB_REQ / 4u] = (ml_glb_in[M_GLB_DB_REQ / 4u] & ~(1u << s)) |
+	    ((ml_glb_out[M_GLB_DB_ACK / 4u] ^ (1u << s)) & (1u << s));
+	ml_to_gpu(ml_glb_in, 64);
+	ml_ring_db(0);
+	return ml_acked(&gin[M_CSG_REQ / 4u], &gout[M_CSG_ACK / 4u], 7u, 200);
+}
+
+static bool
+ml_slot_start(unsigned s, unsigned g)
+{
+	struct ml_group *grp = &ml_groups[g];
+	volatile uint32_t *gin, *gout, *sin, *sout;
+	uint32_t *gc;
+	uint64_t shaders = ml_shader_present;
+	unsigned compute = 0;
+
+	/* Ensure MT6899 shader cores & tiler hardware are powered on before starting CSG. */
+	ml_wr(M_SHADER_PWRON_LO, ml_shader_present);
+	ml_wr(M_TILER_PWRON_LO, ml_tiler_present ? ml_tiler_present : 1u);
+	unsigned pw = 0;
+	for (; pw < 50; pw++) {
+		if ((ml_rd(M_SHADER_READY_LO) & ml_shader_present) == ml_shader_present &&
+		    (ml_rd(M_TILER_READY_LO) & 1u) != 0) {
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	ml_say("mali: pwr %ums L2=%#x SH=%#x TL=%#x\n",
+	    pw, ml_rd(M_L2_READY_LO), ml_rd(M_SHADER_READY_LO), ml_rd(M_TILER_READY_LO));
+
+	ml_group_blocks(s, &gin, &gout, &gc);
+	if (gin == NULL || gout == NULL || grp->queues > gc[M_GROUP_STREAM_NUM / 4u]) return false;
+	for (unsigned q = 0; q < grp->queues; q++) {
+		struct ml_queue *mq = &grp->q[q];
+		uint64_t *r = (uint64_t *)mq->ring;
+		*mq->seqno = mq->submitted;
+		ml_to_gpu(mq->seqno, 8);
+		mq->seen = mq->submitted;
+		bzero((void *)mq->ring, mq->ring_size);
+		r[0] = 34ULL << 56 | 0xfULL; /* REQ_RESOURCE: compute, fragment, tiler, IDVS */
+		for (unsigned h = 0; h < M_MAX_HEAPS; h++) {
+			if (ml_heaps[h].used && ml_heaps[h].vm == grp->vm) {
+				r[1] = 1ULL << 56 | (ml_heaps[h].ctx_va & 0xffffffffffffULL); /* MOVE48 r0 <- ctx */
+				r[2] = 48ULL << 56;                                           /* HEAP_SET */
+				break;
+			}
+		}
+		mq->insert = 64;
+		ml_to_gpu((void *)mq->ring, mq->ring_size);
+		mq->user_in = (volatile uint32_t *)ml_slots[s].user[q];
+		mq->user_out = (volatile uint32_t *)(ml_slots[s].user[q] + M_GPU_PAGE);
+		bzero((void *)mq->user_in, M_GPU_PAGE);
+		bzero((void *)mq->user_out, M_GPU_PAGE);
+		mq->user_in[M_CS_INSERT / 4u] = (uint32_t)mq->insert;
+		ml_to_gpu(mq->user_in, M_GPU_PAGE);
+		ml_to_gpu(mq->user_out, M_GPU_PAGE);
+		ml_stream_blocks(gc, q, &sin, &sout);
+		if (sin == NULL || sout == NULL) return false;
+		ml_from_gpu(sin, 128);
+		ml_from_gpu(sout, 128);
+		sin[M_CS_BASE_LO / 4u] = (uint32_t)mq->ring_va;
+		sin[M_CS_BASE_HI / 4u] = (uint32_t)(mq->ring_va >> 32);
+		sin[M_CS_SIZE / 4u] = mq->ring_size;
+		sin[M_CS_USER_INPUT_LO / 4u] = ml_slots[s].user_va[q];
+		sin[M_CS_USER_INPUT_HI / 4u] = 0;
+		sin[M_CS_USER_OUTPUT_LO / 4u] = ml_slots[s].user_va[q] + M_GPU_PAGE;
+		sin[M_CS_USER_OUTPUT_HI / 4u] = 0;
+		sin[M_CS_CONFIG / 4u] = ((1u + s) << 8) | 1u;
+		sin[M_CS_ACK_IRQ_MASK / 4u] = 0xffffffffu;
+		sin[M_CS_REQ / 4u] = (sout[M_CS_ACK / 4u] & 0xc0000000u) | M_CS_REQ_IDLE_BITS | M_CS_STATE_START;
+		ml_to_gpu(sin, 128);
+	}
+	for (uint64_t m = shaders; m; m &= m - 1) compute++;
+	ml_from_gpu(gout, 64);
+	uint32_t gack = gout[M_CSG_ACK / 4u];
+	gin[M_CSG_DB_REQ / 4u] = gout[M_CSG_DB_ACK / 4u] ^ ((1u << grp->queues) - 1u);
+	gin[M_CSG_ALLOW_COMPUTE_LO / 4u] = (uint32_t)shaders;
+	gin[M_CSG_ALLOW_COMPUTE_HI / 4u] = 0;
+	gin[M_CSG_ALLOW_FRAGMENT_LO / 4u] = (uint32_t)shaders;
+	gin[M_CSG_ALLOW_FRAGMENT_HI / 4u] = 0;
+	gin[M_CSG_ALLOW_OTHER / 4u] = ml_tiler_present ? ml_tiler_present : 1u;
+	gin[M_CSG_EP_REQ_LO / 4u] = compute | (compute << 8) | (1u << 16) | ((uint32_t)(15u - s) << 28);
+	gin[M_CSG_EP_REQ_HI / 4u] = 0;
+	gin[M_CSG_CONFIG / 4u] = ml_vms[grp->vm].as;
+	gin[M_CSG_SUSPEND_BUF_LO / 4u] = ml_slots[s].suspend_va;
+	gin[M_CSG_SUSPEND_BUF_HI / 4u] = 0;
+	gin[M_CSG_ACK_IRQ_MASK / 4u] = 0xffffffffu;
+	gin[M_CSG_REQ / 4u] = (gack & ~(7u | M_CSG_REQ_EP_CFG)) | M_CSG_STATE_START | ((~gack) & M_CSG_REQ_EP_CFG);
+	ml_to_gpu(gin, 128);
+	ml_from_gpu(ml_glb_out, 64);
+	ml_glb_in[M_GLB_DB_REQ / 4u] = (ml_glb_in[M_GLB_DB_REQ / 4u] & ~(1u << s)) |
+	    ((ml_glb_out[M_GLB_DB_ACK / 4u] ^ (1u << s)) & (1u << s));
+	ml_to_gpu(ml_glb_in, 64);
+	ml_ring_db(0);
+	ml_ring_db(1u + s);
+	if (!ml_acked(&gin[M_CSG_REQ / 4u], &gout[M_CSG_ACK / 4u], 7u, 200)) {
+		ml_say("mali: group %u did not start in slot %u (req=%#x ack=%#x)\n",
+		    g, s, gin[M_CSG_REQ / 4u], gout[M_CSG_ACK / 4u]);
+		return false;
+	}
+	ml_slot_idle[s] = false;
+	ml_from_gpu(gout, 64);
+	ml_say("mali: group %u started slot=%u as=%u ep=%#x/%#x\n",
+	    g, s, ml_vms[grp->vm].as, gout[0x10 / 4u], gout[0x14 / 4u]);
+	return true;
+}
+
+static bool
+ml_group_idle(unsigned g)
+{
+	for (unsigned q = 0; q < ml_groups[g].queues; q++) {
+		ml_from_gpu(ml_groups[g].q[q].seqno, 8);
+		if (*ml_groups[g].q[q].seqno < ml_groups[g].q[q].submitted) return false;
+	}
+	return true;
+}
+
+static bool
+ml_evict_one(unsigned keep, bool other_vm)
+{
+	int victim = -1;
+	uint64_t oldest = ~0ULL;
+	ml_flush_gpu();
+	for (unsigned s = 0; s < M_CSG_SLOTS; s++) {
+		if (ml_slot_group[s] == 0 || ml_slot_group[s] == 0xff) continue;
+		unsigned v = ml_slot_group[s] - 1u;
+		if (v == keep || (other_vm && ml_groups[v].vm == ml_groups[keep].vm) || !ml_group_idle(v)) continue;
+		if (ml_groups[v].last_used < oldest) { oldest = ml_groups[v].last_used; victim = (int)s; }
+	}
+	if (victim < 0) return false;
+	(void)ml_slot_stop((unsigned)victim);
+	ml_groups[ml_slot_group[victim] - 1u].slot = -1;
+	ml_slot_group[victim] = 0;
+	return true;
+}
+
+static bool
+ml_vm_bind(unsigned vm)
+{
+	unsigned as = 0;
+	if (ml_vms[vm].as != 0) return true;
+	for (unsigned a = 1; a < M_AS_SLOTS && as == 0; a++) {
+		if (ml_as_vm[a] == 0) as = a;
+	}
+	if (as == 0) {
+		uint64_t oldest = ~0ULL;
+		for (unsigned a = 1; a < M_AS_SLOTS; a++) {
+			unsigned v = ml_as_vm[a];
+			bool working = false;
+			for (unsigned g = 0; g < M_MAX_GROUPS && !working; g++) {
+				working = ml_groups[g].used && ml_groups[g].vm == v && ml_groups[g].slot >= 0;
+			}
+			if (!working && ml_vms[v].last_used < oldest) { oldest = ml_vms[v].last_used; as = a; }
+		}
+		if (as == 0) return false;
+		ml_as_off(as);
+		ml_vms[ml_as_vm[as]].as = 0;
+	}
+	ml_as_vm[as] = vm;
+	ml_vms[vm].as = as;
+	ml_vms[vm].flush_pending = false;
+	ml_as_program(as, ml_vms[vm].root);
+	ml_vms[vm].flushed = ++ml_flush_stamp;
+	return true;
+}
+
+static bool
+ml_group_bind(unsigned g)
+{
+	struct ml_group *grp = &ml_groups[g];
+	unsigned slots_there = ml_glb_ctl[M_GLB_GROUP_NUM_W] < M_CSG_SLOTS ? ml_glb_ctl[M_GLB_GROUP_NUM_W] : M_CSG_SLOTS;
+	int s = -1;
+	if (grp->slot >= 0) return true;
+	while (!ml_vm_bind(grp->vm)) {
+		if (!ml_evict_one(g, true)) return false;
+	}
+	for (;;) {
+		for (unsigned i = 0; i < slots_there && s < 0; i++) {
+			if (ml_slot_group[i] == 0) s = (int)i;
+		}
+		if (s >= 0) break;
+		if (!ml_evict_one(g, false)) return false;
+	}
+	if (!ml_slot_make((unsigned)s) || !ml_slot_start((unsigned)s, g)) return false;
+	ml_slot_group[s] = g + 1u;
+	grp->slot = s;
+	return true;
+}
+
+int mt6899_mali_group_new(int vm, unsigned int nqueues, const uint32_t *ring_sizes, uint8_t priority)
+{
+	unsigned g;
+	if (vm <= 0 || vm >= (int)M_MAX_VMS || !ml_vms[vm].used || nqueues == 0 || nqueues > M_MAX_QUEUES) return -1;
+	for (g = 0; g < M_MAX_GROUPS && ml_groups[g].used; g++) {}
+	if (g == M_MAX_GROUPS) return -1;
+	struct ml_group *grp = &ml_groups[g];
+	bzero(grp, sizeof(*grp));
+	grp->slot = -1;
+	grp->vm = (unsigned)vm;
+	for (unsigned q = 0; q < nqueues; q++) {
+		struct ml_queue *mq = &grp->q[q];
+		uint32_t sz = ring_sizes[q];
+		if (sz < 0x1000u || sz > 0x100000u || (sz & (sz - 1u))) sz = 0;
+		else {
+			mq->ring = ml_vm_kregion((unsigned)vm, sz, &mq->ring_va, false);
+			mq->seqno = (volatile uint64_t *)ml_vm_kregion((unsigned)vm, M_GPU_PAGE, &mq->seqno_va, false);
+		}
+		if (sz == 0 || mq->ring == 0 || mq->seqno == NULL) {
+			for (unsigned k = 0; k <= q; k++) {
+				ml_vm_kfree((unsigned)vm, grp->q[k].ring_va, grp->q[k].ring, grp->q[k].ring_size);
+				ml_vm_kfree((unsigned)vm, grp->q[k].seqno_va, (vm_offset_t)grp->q[k].seqno, M_GPU_PAGE);
+			}
+			return -1;
+		}
+		mq->ring_size = sz;
+		*mq->seqno = 0;
+		ml_to_gpu(mq->seqno, 8);
+	}
+	ml_as_update((unsigned)vm);
+	grp->used = true;
+	grp->queues = nqueues;
+	grp->priority = priority;
+	grp->last_used = mach_absolute_time();
+	ml_say("mali: group %u made vm=%d q=%u\n", g, vm, nqueues);
+	return (int)g;
+}
+
+void mt6899_mali_group_free(int g)
+{
+	if (g < 0 || g >= (int)M_MAX_GROUPS || !ml_groups[g].used) return;
+	struct ml_group *grp = &ml_groups[g];
+	if (grp->slot >= 0) {
+		(void)ml_slot_stop((unsigned)grp->slot);
+		ml_slot_group[grp->slot] = 0;
+		grp->slot = -1;
+	}
+	grp->used = false;
+	for (unsigned q = 0; q < grp->queues; q++) {
+		ml_vm_kfree(grp->vm, grp->q[q].ring_va, grp->q[q].ring, grp->q[q].ring_size);
+		ml_vm_kfree(grp->vm, grp->q[q].seqno_va, (vm_offset_t)grp->q[q].seqno, M_GPU_PAGE);
+	}
+}
+
+static uint64_t
+ml_heap_grow(unsigned vm, uint64_t ctx_va)
+{
+	for (unsigned h = 0; h < M_MAX_HEAPS; h++) {
+		if (!ml_heaps[h].used || ml_heaps[h].ctx_va != ctx_va || ml_heaps[h].vm != vm) continue;
+		unsigned i = ml_heaps[h].chunks;
+		uint32_t sz = ml_heaps[h].chunk_size;
+		if (i >= ml_heaps[h].max_chunks) { ml_heaps[h].at_most++; return 0; }
+		ml_vms[vm].kernel_next = (ml_vms[vm].kernel_next + sz - 1) & ~(uint64_t)(sz - 1);
+		ml_heaps[h].chunk[i] = ml_vm_kregion(vm, sz, &ml_heaps[h].chunk_va[i], false);
+		if (ml_heaps[h].chunk[i] == 0) return 0;
+		*(uint64_t *)ml_heaps[h].chunk[i] = 0;
+		ml_to_gpu((void *)ml_heaps[h].chunk[i], 64);
+		ml_heaps[h].chunks = i + 1;
+		ml_as_update(vm);
+		return (ml_heaps[h].chunk_va[i] & ~0xfffULL) | (sz >> 12);
+	}
+	return 0;
+}
+
+static void
+ml_group_restart(unsigned g)
+{
+	struct ml_group *grp = &ml_groups[g];
+	if (grp->slot < 0) return;
+	unsigned s = (unsigned)grp->slot;
+	grp->restarts++;
+	bool stopped = ml_slot_stop(s);
+	ml_as_update(grp->vm);
+	for (unsigned q = 0; q < grp->queues; q++) {
+		struct ml_queue *mq = &grp->q[q];
+		ml_from_gpu(mq->seqno, 8);
+		if (*mq->seqno < mq->submitted) {
+			mq->lost[mq->lost_next % M_LOST_RANGES].after = *mq->seqno;
+			mq->lost[mq->lost_next % M_LOST_RANGES].upto = mq->submitted;
+			mq->lost_next++;
+		}
+		if (!stopped) { *mq->seqno = mq->submitted; ml_to_gpu(mq->seqno, 8); mq->seen = mq->submitted; }
+	}
+	if (!stopped) { ml_slot_group[s] = 0xff; grp->slot = -1; return; }
+	if (!ml_slot_start(s, g)) {
+		ml_slot_group[s] = 0; grp->slot = -1;
+		for (unsigned q = 0; q < grp->queues; q++) {
+			*grp->q[q].seqno = grp->q[q].submitted;
+			ml_to_gpu(grp->q[q].seqno, 8);
+			grp->q[q].seen = grp->q[q].submitted;
+		}
+		return;
+	}
+	ml_wr(M_MMU_INT_CLEAR, 0xffffffffu);
+	ml_say("mali: group %u restarted (#%u)\n", g, grp->restarts);
+}
+
+static void
+ml_mmu_faults(void)
+{
+	uint32_t raw = ml_rd(M_MMU_INT_RAWSTAT);
+	if (raw == 0) return;
+	for (unsigned as = 1; as < M_AS_SLOTS; as++) {
+		uint32_t bits = 1u << as;
+		unsigned vm = ml_as_vm[as];
+		if (vm == 0 || !ml_vms[vm].used || !(raw & bits)) continue;
+		uint32_t base = M_AS0 + as * 0x40u;
+		ml_say("mali: AS%u (vm=%u) page fault %#x @ %#llx\n",
+		    as, vm, ml_rd(base + M_AS_FAULTSTATUS), (unsigned long long)ml_rd64(base + M_AS_FAULTADDRESS));
+		ml_wr(M_MMU_INT_CLEAR, bits);
+		ml_as_off(as);
+		bool any = false;
+		for (unsigned g = 0; g < M_MAX_GROUPS; g++) {
+			if (ml_groups[g].used && ml_groups[g].vm == vm && ml_groups[g].slot >= 0) {
+				ml_group_restart(g); any = true;
+			}
+		}
+		if (!any) ml_as_update(vm);
+	}
+}
+
+static void
+ml_tiler_oom(void)
+{
+	static volatile UInt32 busy;
+	if (!OSCompareAndSwap(0, 1, &busy)) return;
+	for (unsigned s = 0; s < M_CSG_SLOTS; s++) {
+		if (ml_slot_group[s] == 0 || ml_slot_group[s] == 0xff) continue;
+		unsigned g = ml_slot_group[s] - 1u;
+		volatile uint32_t *gin, *gout, *sin, *sout;
+		uint32_t *gc;
+		bool rang = false;
+		ml_group_blocks(s, &gin, &gout, &gc);
+		for (unsigned q = 0; q < ml_groups[g].queues; q++) {
+			ml_stream_blocks(gc, q, &sin, &sout);
+			ml_from_gpu(sout, 256);
+			uint32_t ev = sin[M_CS_REQ / 4u] ^ sout[M_CS_ACK / 4u];
+			if (ev & M_CS_FATAL_BIT) {
+				ml_say("mali: g%u q%u fatal %#x info=%#x%08x\n",
+				    g, q, sout[M_CS_FATAL / 4u], sout[0x94 / 4u], sout[0x90 / 4u]);
+				ml_group_restart(g);
+				rang = false;
+				break;
+			}
+			if (ev & M_CS_FAULT_BIT) {
+				ml_say("mali: g%u q%u fault %#x info=%#x%08x\n",
+				    g, q, sout[M_CS_FAULT / 4u], sout[0x8c / 4u], sout[0x88 / 4u]);
+				sin[M_CS_REQ / 4u] = (sin[M_CS_REQ / 4u] & ~M_CS_FAULT_BIT) | (sout[M_CS_ACK / 4u] & M_CS_FAULT_BIT);
+				ml_to_gpu(sin, 64);
+				ml_from_gpu(gout, 64);
+				gin[M_CSG_DB_REQ / 4u] = (gin[M_CSG_DB_REQ / 4u] & ~(1u << q)) |
+				    ((gout[M_CSG_DB_ACK / 4u] ^ (1u << q)) & (1u << q));
+				rang = true;
+			}
+			if (!(ev & M_CS_TILER_OOM)) continue;
+			uint64_t ctx = (uint64_t)sout[M_CS_HEAP_ADDRESS / 4u] | ((uint64_t)sout[M_CS_HEAP_ADDRESS / 4u + 1] << 32);
+			uint64_t chunk = ml_heap_grow(ml_groups[g].vm, ctx);
+			*(volatile uint64_t *)&sin[M_CS_HEAP_START / 4u] = chunk;
+			*(volatile uint64_t *)&sin[M_CS_HEAP_END / 4u] = chunk;
+			sin[M_CS_REQ / 4u] = (sin[M_CS_REQ / 4u] & ~M_CS_TILER_OOM) | (sout[M_CS_ACK / 4u] & M_CS_TILER_OOM);
+			ml_to_gpu(sin, 64);
+			ml_from_gpu(gout, 64);
+			gin[M_CSG_DB_REQ / 4u] = (gin[M_CSG_DB_REQ / 4u] & ~(1u << q)) |
+			    ((gout[M_CSG_DB_ACK / 4u] ^ (1u << q)) & (1u << q));
+			rang = true;
+		}
+		if (rang) {
+			ml_from_gpu(gout, 64);
+			gin[M_CSG_IRQ_ACK / 4u] = gout[M_CSG_IRQ_REQ / 4u];
+			ml_to_gpu(gin, 64);
+			ml_from_gpu(ml_glb_out, 64);
+			ml_glb_in[M_GLB_DB_REQ / 4u] = (ml_glb_in[M_GLB_DB_REQ / 4u] & ~(1u << s)) |
+			    ((ml_glb_out[M_GLB_DB_ACK / 4u] ^ (1u << s)) & (1u << s));
+			ml_to_gpu(ml_glb_in, 64);
+			ml_ring_db(0);
+			ml_ring_db(1u + s);
+		}
+	}
+	busy = 0;
+}
+
+uint64_t mt6899_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size)
+{
+	if (g < 0 || g >= (int)M_MAX_GROUPS || !ml_groups[g].used || q >= ml_groups[g].queues || (size & 7u) || size == 0) {
+		return 0;
+	}
+	uint64_t deadline;
+	clock_interval_to_deadline(3000, 1000 * 1000, &deadline);
+	while (!ml_group_bind((unsigned)g)) {
+		if (mach_absolute_time() >= deadline) return 0;
+		ml_flush_gpu();
+		ml_mmu_faults();
+		ml_tiler_oom();
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	unsigned s = (unsigned)ml_groups[g].slot;
+	ml_groups[g].last_used = ml_vms[ml_groups[g].vm].last_used = mach_absolute_time();
+	struct ml_queue *mq = &ml_groups[g].q[q];
+	ml_from_gpu(mq->user_out, 16);
+	uint64_t cmd[24];
+	if (mq->insert + sizeof(cmd) - *(volatile uint64_t *)mq->user_out > mq->ring_size) return 0;
+	if (ml_vms[ml_groups[g].vm].flush_pending) {
+		ml_as_update(ml_groups[g].vm);
+		ml_vms[ml_groups[g].vm].flush_pending = false;
+	}
+	mq->submitted++;
+	unsigned n = 0;
+	cmd[n++] = 1ULL << 56 | 92ULL << 48 | (stream & 0xffffffffffffULL); /* MOVE48 r92 <- stream */
+	cmd[n++] = 2ULL << 56 | 94ULL << 48 | size;                          /* MOVE32 r94 <- size */
+	cmd[n++] = 32ULL << 56 | 92ULL << 40 | 94ULL << 32;                  /* CALL [r92], r94 */
+	cmd[n++] = 3ULL << 56 | 0xffffULL << 16;                             /* WAIT_ALL (v12: 16 scoreboards) */
+	cmd[n++] = 1ULL << 56 | 92ULL << 48 | mq->seqno_va;                  /* MOVE48 r92 <- seqno_va */
+	cmd[n++] = 1ULL << 56 | 94ULL << 48 | 1ULL;                          /* MOVE48 r94 <- 1 */
+	cmd[n++] = 51ULL << 56 | 92ULL << 40 | 94ULL << 32 | 2ULL << 1;      /* SYNC_ADD64 [r92] += 1 */
+	cmd[n++] = 0ULL;
+	while ((mq->insert + n * 8u) & 63u) cmd[n++] = 0ULL;
+	for (unsigned i = 0; i < n; i++) {
+		*(uint64_t *)(mq->ring + ((mq->insert + i * 8u) & (mq->ring_size - 1u))) = cmd[i];
+	}
+	uint64_t at = mq->insert & (mq->ring_size - 1u), len = (uint64_t)n * 8u;
+	if (at + len <= mq->ring_size) ml_to_gpu((void *)(mq->ring + at), (size_t)len);
+	else {
+		ml_to_gpu((void *)(mq->ring + at), (size_t)(mq->ring_size - at));
+		ml_to_gpu((void *)mq->ring, (size_t)(at + len - mq->ring_size));
+	}
+	mq->insert += len;
+	*(volatile uint64_t *)mq->user_in = mq->insert;
+	ml_to_gpu(mq->user_in, 16);
+	ml_flush_gpu();
+	volatile uint32_t *gin, *gout;
+	uint32_t *gc;
+	ml_group_blocks(s, &gin, &gout, &gc);
+	ml_from_gpu(gout, 64);
+	bool was_idle = ml_slot_idle[s] || (((gin[M_CSG_REQ / 4u] ^ gout[M_CSG_ACK / 4u]) & M_CSG_REQ_IDLE) != 0);
+	ml_slot_idle[s] = false;
+	gin[M_CSG_REQ / 4u] = (gin[M_CSG_REQ / 4u] & ~M_CSG_REQ_IDLE) | (gout[M_CSG_ACK / 4u] & M_CSG_REQ_IDLE);
+	if (was_idle) {
+		gin[M_CSG_REQ / 4u] = (gin[M_CSG_REQ / 4u] & ~M_CSG_REQ_EP_CFG) |
+		    ((gout[M_CSG_ACK / 4u] ^ M_CSG_REQ_EP_CFG) & M_CSG_REQ_EP_CFG);
+	}
+	gin[M_CSG_IRQ_ACK / 4u] = gout[M_CSG_IRQ_REQ / 4u];
+	gin[M_CSG_DB_REQ / 4u] = (gin[M_CSG_DB_REQ / 4u] & ~(1u << q)) | ((gout[M_CSG_DB_ACK / 4u] ^ (1u << q)) & (1u << q));
+	ml_to_gpu(gin, 64);
+	ml_from_gpu(ml_glb_out, 64);
+	ml_glb_in[M_GLB_DB_REQ / 4u] = (ml_glb_in[M_GLB_DB_REQ / 4u] & ~(1u << s)) |
+	    ((ml_glb_out[M_GLB_DB_ACK / 4u] ^ (1u << s)) & (1u << s));
+	ml_to_gpu(ml_glb_in, 64);
+	ml_ring_db(0);
+	ml_ring_db(1u + s);
+	return mq->submitted;
+}
+
+bool mt6899_mali_lost(int g, unsigned int q, uint64_t seqno)
+{
+	if (g < 0 || g >= (int)M_MAX_GROUPS || !ml_groups[g].used || q >= ml_groups[g].queues) return false;
+	for (unsigned i = 0; i < M_LOST_RANGES; i++) {
+		if (seqno > ml_groups[g].q[q].lost[i].after && seqno <= ml_groups[g].q[q].lost[i].upto) return true;
+	}
+	return false;
+}
+
+uint64_t mt6899_mali_reached(int g, unsigned int q)
+{
+	if (g < 0 || g >= (int)M_MAX_GROUPS || !ml_groups[g].used || q >= ml_groups[g].queues) return 0;
+	struct ml_queue *mq = &ml_groups[g].q[q];
+	if (ml_groups[g].slot < 0) {
+		ml_from_gpu(mq->seqno, 8);
+		mq->seen = *mq->seqno;
+		return mq->seen;
+	}
+	ml_flush_gpu();
+	ml_mmu_faults();
+	ml_tiler_oom();
+	ml_from_gpu(mq->seqno, 8);
+	mq->seen = *mq->seqno;
+	return mq->seen;
+}
+
+unsigned mt6899_mali_snapshot_group(int g, uint64_t *snap, unsigned most)
+{
+	unsigned n = 0;
+	if (g < 0 || g >= (int)M_MAX_GROUPS || !ml_groups[g].used) return 0;
+	for (unsigned q = 0; q < ml_groups[g].queues && n < most; q++, n++) snap[n] = ml_groups[g].q[q].submitted;
+	return n;
+}
+
+bool mt6899_mali_done_group(int g, const uint64_t *snap, unsigned n)
+{
+	if (g < 0 || g >= (int)M_MAX_GROUPS || !ml_groups[g].used) return true;
+	for (unsigned q = 0; q < n && q < ml_groups[g].queues; q++) {
+		if (snap[q] != 0 && mt6899_mali_reached(g, q) < snap[q]) return false;
+	}
+	return true;
+}
+
+unsigned mt6899_mali_snapshot(uint64_t *snap, unsigned most)
+{
+	unsigned n = 0;
+	for (unsigned g = 0; g < M_MAX_GROUPS; g++) {
+		for (unsigned q = 0; q < M_MAX_QUEUES && n < most; q++, n++) {
+			snap[n] = (ml_groups[g].used && q < ml_groups[g].queues) ? ml_groups[g].q[q].submitted : 0;
+		}
+	}
+	return n;
+}
+
+bool mt6899_mali_done(const uint64_t *snap, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++) {
+		unsigned g = i / M_MAX_QUEUES, q = i % M_MAX_QUEUES;
+		if (snap[i] != 0 && ml_groups[g].used && q < ml_groups[g].queues && mt6899_mali_reached((int)g, q) < snap[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void mt6899_mali_debug(void)
+{
+	ml_say("mali: debug gpu_st=%#x mcu=%u mmu_irq=%#x job_irq=%#x L2=%#x SH=%#x TL=%#x as1_flt=%#x@%#llx as2_flt=%#x@%#llx gflt=%#x@%#llx\n",
+	    ml_rd(M_GPU_STATUS), ml_rd(M_MCU_STATUS), ml_rd(M_MMU_INT_RAWSTAT), ml_rd(M_JOB_INT_RAWSTAT),
+	    ml_rd(M_L2_READY_LO), ml_rd(M_SHADER_READY_LO), ml_rd(M_TILER_READY_LO),
+	    ml_rd(M_AS0 + 0x40u + M_AS_FAULTSTATUS), (unsigned long long)ml_rd64(M_AS0 + 0x40u + M_AS_FAULTADDRESS),
+	    ml_rd(M_AS0 + 0x80u + M_AS_FAULTSTATUS), (unsigned long long)ml_rd64(M_AS0 + 0x80u + M_AS_FAULTADDRESS),
+	    ml_rd(M_GPU_FAULT_STATUS), (unsigned long long)ml_rd64(M_GPU_FAULT_ADDR_LO));
+	for (unsigned s = 0; s < M_CSG_SLOTS; s++) {
+		if (ml_slot_group[s] == 0 || ml_slot_group[s] == 0xff) continue;
+		unsigned g = ml_slot_group[s] - 1u;
+		volatile uint32_t *gin, *gout, *sin, *sout;
+		uint32_t *gc;
+		ml_group_blocks(s, &gin, &gout, &gc);
+		ml_from_gpu(gout, 64);
+		ml_say("mali: s%u g%u vm=%u as=%u csg req=%#x ack=%#x ep=%#x/%#x\n",
+		    s, g, ml_groups[g].vm, ml_vms[ml_groups[g].vm].as,
+		    gin[M_CSG_REQ / 4u], gout[M_CSG_ACK / 4u], gout[0x10 / 4u], gout[0x14 / 4u]);
+		for (unsigned q = 0; q < ml_groups[g].queues; q++) {
+			struct ml_queue *mq = &ml_groups[g].q[q];
+			ml_stream_blocks(gc, q, &sin, &sout);
+			ml_from_gpu(sout, 256);
+			ml_from_gpu(mq->user_out, 16);
+			ml_from_gpu(mq->seqno, 8);
+			ml_say("mali:   q%u ins=%#llx ext=%#llx wait=%#x blk=%#x flt=%#x fat=%#x seq=%llu/%llu\n",
+			    q, (unsigned long long)mq->insert, (unsigned long long)*(volatile uint64_t *)mq->user_out,
+			    sout[0x48 / 4u], sout[0x60 / 4u], sout[M_CS_FAULT / 4u], sout[M_CS_FATAL / 4u],
+			    (unsigned long long)*mq->seqno, (unsigned long long)mq->submitted);
+		}
+	}
+}
+
+void mt6899_mali_flush(void) { ml_flush_gpu(); }
+
+void mt6899_mali_info(uint32_t *regs, uint32_t *csif)
+{
+	uint32_t *gc = ml_glb_ctl + M_GROUP_CONTROL_0 / 4u;
+	uint32_t *sc = gc + M_STREAM_CONTROL_0 / 4u;
+	for (unsigned i = 0; i < 0x130u / 4u; i++) regs[i] = ml_rd(i * 4u);
+	regs[M_COHERENCY_FEATURES / 4u] = ml_rd(M_COHERENCY_FEATURES);
+	ml_from_gpu((void *)ml_shared_kva, ml_shared_size);
+	uint32_t feat = sc[M_STREAM_FEATURES / 4u];
+	csif[0] = ml_glb_ctl[M_GLB_GROUP_NUM_W];
+	csif[1] = gc[M_GROUP_STREAM_NUM / 4u];
+	csif[2] = (feat & 0xffu) + 1u;
+	csif[3] = (feat >> 8) & 0xffu;
+	csif[4] = 4u;
+}
+
+/* ---- MT6899 GPUEB IPI power-on + CSF v3.6 boot ---- */
+
+static bool
+ml_gpueb_power_on(void)
 {
 	vm_offset_t gpr_va = ml_io_map((vm_offset_t)GPUEB_GPR_PHYS, 0x64);
 	vm_offset_t mctl = ml_io_map((vm_offset_t)GPUEB_MBOX_CTL_PHYS, 0x80);
 	vm_offset_t mmem = ml_io_map((vm_offset_t)GPUEB_MBOX_MEM_PHYS, 0x280);
-	volatile uint32_t *tx, *rx;
-	uint32_t magic, wait_ms, rbit = 0;
-
-	if (gpr_va == 0 || mctl == 0 || mmem == 0) {
-		return false;
-	}
-	magic = *(volatile uint32_t *)(gpr_va + 13u * 4u);
-	if (magic == 0) {
-		darwin_say("mali: mt6899: gpueb magic=0!\n");
-		return false;
-	}
-	tx = (volatile uint32_t *)(mmem + 4u * 4u);
-	rx = (volatile uint32_t *)(mmem + 58u * 4u);
+	if (gpr_va == 0 || mctl == 0 || mmem == 0) return false;
+	uint32_t magic = *(volatile uint32_t *)(gpr_va + 13u * 4u);
+	if (magic == 0) { ml_say("mali: mt6899: gpueb magic=0!\n"); return false; }
+	volatile uint32_t *tx = (volatile uint32_t *)(mmem + 4u * 4u);
+	volatile uint32_t *rx = (volatile uint32_t *)(mmem + 58u * 4u);
 	tx[0] = magic; tx[1] = 6u; tx[2] = 0; tx[3] = 0;
 	tx[4] = 1u;    tx[5] = 0;  tx[6] = 0; tx[7] = 0;
 	__asm__ volatile("dsb sy" ::: "memory");
 	*(volatile uint32_t *)(mctl + 0x04) = (1u << 1);
 	__asm__ volatile("dsb sy" ::: "memory");
-	for (wait_ms = 0; wait_ms < 500; wait_ms++) {
+	uint32_t rbit = 0, w;
+	for (w = 0; w < 500; w++) {
 		rbit = *(volatile uint32_t *)(mctl + 0x78);
-		if (rbit & (1u << 1)) {
-			break;
-		}
+		if (rbit & (1u << 1)) break;
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-	darwin_say("mali: mt6899: gpueb pwr_on wait=%ums recv=%#x rx=%#x,%#x,%#x\n",
-	    wait_ms, rbit, rx[0], rx[1], rx[4]);
-	if (rbit & (1u << 1)) {
-		*(volatile uint32_t *)(mctl + 0x74) = (1u << 1);
-		return rx[0] == 0;
-	}
+	ml_say("mali: mt6899: gpueb pwr_on %ums recv=%#x rx=%#x\n", w, rbit, rx[0]);
+	if (rbit & (1u << 1)) { *(volatile uint32_t *)(mctl + 0x74) = (1u << 1); return rx[0] == 0; }
 	return false;
 }
 
@@ -397,276 +1336,137 @@ static void
 darwin_mali_mt6899_init(void)
 {
 	uint32_t ask = 0;
-	struct mali_state *m = &g_mali;
-	const uint8_t *fw;
+	if (darwin_board()->soc == NULL || strcmp(darwin_board()->soc, "mt6899") != 0) return;
+	if (!PE_parse_boot_argn("mali_boot", &ask, sizeof(ask)) || ask == 0) return;
+
+	ml_say("mali: mt6899: === BOOT ===\n");
+	ml_regs = ml_io_map((vm_offset_t)MALI_PHYS, MALI_SIZE);
+	if (ml_regs == 0) { ml_say("mali: map 0x13000000 failed\n"); return; }
+	if (ml_rd(M_GPU_ID) == 0 && !ml_gpueb_power_on()) {
+		ml_say("mali: GPUEB power-on failed\n");
+		return;
+	}
+	uint32_t gpu_id = ml_rd(M_GPU_ID), mmuf = ml_rd(M_MMU_FEATURES);
+	ml_shader_present = ml_rd(M_SHADER_PRESENT_LO);
+	ml_tiler_present = ml_rd(M_TILER_PRESENT_LO);
+	uint32_t l2_lo = ml_rd(M_L2_PRESENT_LO);
+	ml_va_bits = mmuf & 0xffu;
+	if (ml_va_bits == 0 || ml_va_bits > 48u) ml_va_bits = 48u;
+	ml_say("mali: GPU_ID=%#x CSF=%#x SH=%#x L2P=%#x TP=%#x VA=%u\n",
+	    gpu_id, ml_rd(M_CSF_ID), ml_shader_present, l2_lo, ml_tiler_present, ml_va_bits);
+	if (gpu_id == 0 || gpu_id == 0xffffffffu) return;
+
 	uint64_t fw_size = 0;
-	uint32_t magic, hdr_end, p, gpu_id, l2f, mmuf, csfid, sh_lo, l2_lo;
-	uint32_t i, irq = 0, va_bits;
-	uint64_t memattr, transcfg, transtab;
-	uint32_t glb_ver, glb_feat, glb_in, glb_out, glb_gnum, glb_gstr;
-
-	(void)mali_map_4k;
-
-	if (darwin_board()->soc == NULL || strcmp(darwin_board()->soc, "mt6899") != 0) {
-		return;
-	}
-	if (!PE_parse_boot_argn("mali_boot", &ask, sizeof(ask)) || ask == 0) {
-		return;
-	}
-
-	darwin_say("mali: mt6899: === CSF v3.6 MCU BOOT ===\n");
-	m->regs = ml_io_map((vm_offset_t)MALI_PHYS, MALI_SIZE);
-	if (m->regs == 0) {
-		darwin_say("mali: mt6899: failed to map 0x13000000\n");
-		return;
-	}
-	if (mali_rd(m->regs, M_GPU_ID) == 0) {
-		if (!mali_gpueb_power_on()) {
-			darwin_say("mali: mt6899: GPUEB power-on failed\n");
-			return;
-		}
-	}
-
-	gpu_id = mali_rd(m->regs, M_GPU_ID);
-	l2f = mali_rd(m->regs, M_L2_FEATURES);
-	mmuf = mali_rd(m->regs, M_MMU_FEATURES);
-	csfid = mali_rd(m->regs, M_CSF_ID);
-	sh_lo = mali_rd(m->regs, M_SHADER_PRESENT_LO);
-	l2_lo = mali_rd(m->regs, M_L2_PRESENT_LO);
-	m->shader_present = sh_lo;
-	darwin_say("mali: mt6899: GPU_ID=%#x L2=%#x MMU=%#x CSF=%#x SH=%#x L2P=%#x COH_F=%#x\n",
-	    gpu_id, l2f, mmuf, csfid, sh_lo, l2_lo, mali_rd(m->regs, M_COHERENCY_FEATURES));
-	if (gpu_id == 0 || gpu_id == 0xffffffffu) {
-		return;
-	}
-
-	/* Load mali_csffw.bin */
-	fw = darwin_image_file("fw", "mali_csffw.bin", &fw_size, NULL);
-	if (fw == NULL || fw_size < 20) {
-		darwin_say("mali: mt6899: mali_csffw.bin missing!\n");
-		return;
-	}
-	memcpy(&magic, fw + 0, 4);
+	const uint8_t *fw = darwin_image_file("fw", "mali_csffw.bin", &fw_size, NULL);
+	if (fw == NULL || fw_size < 20) { ml_say("mali: mali_csffw.bin missing!\n"); return; }
+	uint32_t magic = 0, hdr_end = 0;
+	memcpy(&magic, fw, 4);
 	memcpy(&hdr_end, fw + 16, 4);
-	if (magic != M_FW_MAGIC || hdr_end > fw_size) {
-		darwin_say("mali: mt6899: bad fw hdr magic=%#x end=%#x sz=%llu\n",
-		    magic, hdr_end, (unsigned long long)fw_size);
-		return;
-	}
+	if (magic != M_FW_MAGIC || hdr_end > fw_size) { ml_say("mali: bad fw hdr\n"); return; }
 
-	/* Soft-reset GPU */
-	mali_wr(m->regs, M_GPU_INT_CLEAR, 0xffffffffu);
-	mali_wr(m->regs, M_GPU_INT_MASK, 0);
-	mali_wr(m->regs, M_JOB_INT_MASK, 0);
-	mali_wr(m->regs, M_MMU_INT_MASK, 0);
-	mali_wr(m->regs, M_GPU_CMD, M_GPU_SOFT_RESET);
-	for (i = 0; i < 100; i++) {
-		irq = mali_rd(m->regs, M_GPU_INT_RAWSTAT);
-		if (irq & M_IRQ_RESET_COMPLETED) {
-			break;
-		}
-		delay_for_interval(1, NSEC_PER_MSEC);
-	}
-	mali_wr(m->regs, M_GPU_INT_CLEAR, 0xffffffffu);
-	mali_wr(m->regs, M_COHERENCY_PROTOCOL, M_COH_NONE);
-	darwin_say("mali: mt6899: soft_reset %ums irq=%#x coh=%u\n",
-	    i, irq, mali_rd(m->regs, M_COHERENCY_PROTOCOL));
+	ml_wr(M_GPU_INT_CLEAR, 0xffffffffu);
+	ml_wr(M_GPU_INT_MASK, 0);
+	ml_wr(M_JOB_INT_MASK, 0);
+	ml_wr(M_MMU_INT_MASK, 0);
+	ml_wr(M_GPU_CMD, M_GPU_SOFT_RESET);
+	(void)ml_wait_for(M_GPU_INT_RAWSTAT, M_IRQ_RESET_COMPLETED, M_IRQ_RESET_COMPLETED, 100000);
+	ml_wr(M_GPU_INT_CLEAR, 0xffffffffu);
+	ml_wr(M_COHERENCY_PROTOCOL, M_COH_NONE);
+	ml_wr(M_L2_PWRON_LO, l2_lo ? l2_lo : 1u);
+	(void)ml_wait_for(M_L2_READY_LO, l2_lo ? l2_lo : 1u, l2_lo ? l2_lo : 1u, 100000);
 
-	/* Power on L2 cache */
-	mali_wr(m->regs, M_L2_PWRON_LO, l2_lo ? l2_lo : 1u);
-	for (i = 0; i < 100; i++) {
-		if ((mali_rd(m->regs, M_L2_READY_LO) & (l2_lo ? l2_lo : 1u)) == (l2_lo ? l2_lo : 1u)) {
-			break;
-		}
-		delay_for_interval(1, NSEC_PER_MSEC);
-	}
-	darwin_say("mali: mt6899: L2 ready %ums (ready=%#x)\n", i, mali_rd(m->regs, M_L2_READY_LO));
-
-	/* Allocate L0 page table for AS0 (CSF MCU) */
-	g_mali_ptd.count = 0;
-	m->l0_va = mali_pt_new_tbl(m, &m->l0_pa);
-	if (m->l0_va == NULL) {
-		darwin_say("mali: mt6899: L0 PT alloc failed\n");
-		return;
-	}
-
-	/* Parse & map all non-protected IFACE sections from mali_csffw.bin */
-	p = 20;
-	while (p + 4 <= hdr_end) {
-		uint32_t eh = 0, etype, esize;
-
+	ml_as0_root = ml_new_table();
+	if (ml_as0_root == NULL) return;
+	uint32_t max_va_end = 0x04000000u;
+	for (uint32_t p = 20; p + 4 <= hdr_end;) {
+		uint32_t eh = 0;
 		memcpy(&eh, fw + p, 4);
-		etype = eh & 0xffu;
-		esize = (eh >> 8) & 0xffu;
-		if (esize < 4 || p + esize > hdr_end) {
-			break;
-		}
+		uint32_t etype = eh & 0xffu, esize = (eh >> 8) & 0xffu;
+		if (esize < 4 || p + esize > hdr_end) break;
 		if (etype == 0 && esize >= 24) {
 			uint32_t flags = 0, va_s = 0, va_e = 0, d_s = 0, d_e = 0;
-			uint32_t sec_sz, dlen;
-			bool is_wr, is_ex, is_cached, is_shared;
-			vm_offset_t mem_va = 0;
-
-			memcpy(&flags, fw + p + 4, 4);
-			memcpy(&va_s,  fw + p + 8, 4);
-			memcpy(&va_e,  fw + p + 12, 4);
-			memcpy(&d_s,   fw + p + 16, 4);
-			memcpy(&d_e,   fw + p + 20, 4);
-			if (flags & M_FW_PROT) {
-				darwin_say("mali: mt6899: skip PROT sec %#x..%#x\n", va_s, va_e);
-				p += esize;
-				continue;
-			}
-			sec_sz = va_e - va_s;
-			dlen = d_e - d_s;
-			is_wr = (flags & M_FW_WR) != 0;
-			is_ex = (flags & M_FW_EX) != 0;
-			is_shared = (flags & M_FW_SHARED) != 0;
-			is_cached = !is_shared && ((flags & M_FW_CM_MASK) == M_FW_CM_CACHED);
-
-			if (!mali_alloc_zero(sec_sz, &mem_va)) {
-				darwin_say("mali: mt6899: alloc sec %#x (%u B) failed\n", va_s, sec_sz);
-				return;
-			}
-			if (dlen > 0 && d_e <= fw_size && dlen <= sec_sz) {
-				memcpy((void *)mem_va, fw + d_s, dlen);
-			}
-			mali_flush_poc(mem_va, sec_sz);
-
-			for (uint32_t off = 0; off < sec_sz; off += 4096u) {
-				uint64_t pa = kvtophys(mem_va + off);
-
-				if (!mali_mmu_map_page(m, (uint64_t)va_s + off, pa,
-				    is_wr, is_ex, is_cached)) {
-					darwin_say("mali: mt6899: map failed va=%#x\n", va_s + off);
-					return;
+			memcpy(&flags, fw + p + 4, 4); memcpy(&va_s, fw + p + 8, 4);
+			memcpy(&va_e, fw + p + 12, 4); memcpy(&d_s, fw + p + 16, 4);
+			memcpy(&d_e, fw + p + 20, 4);
+			if (!(flags & M_FW_PROT) && va_e > va_s) {
+				uint32_t sec_sz = va_e - va_s, dlen = d_e - d_s;
+				bool is_wr = (flags & M_FW_WR) != 0, is_ex = (flags & M_FW_EX) != 0;
+				bool is_shared = (flags & M_FW_SHARED) != 0;
+				unsigned cache = M_FW_CACHE(flags);
+				vm_offset_t mem = ml_gpu_mem(sec_sz);
+				if (mem == 0) return;
+				if (dlen > 0 && d_e <= fw_size && dlen <= sec_sz) memcpy((void *)mem, fw + d_s, dlen);
+				ml_to_gpu((void *)mem, round_page(sec_sz));
+				uint64_t attr = is_wr ? M_PTE_RW : M_PTE_RO;
+				if (!is_ex) attr |= M_PTE_NX;
+				attr |= (uint64_t)(cache == 1 ? M_ATTR_CACHED : cache == 3 ? M_ATTR_SHARED : M_ATTR_NON_CACHEABLE) << 2;
+				for (uint32_t off = 0; off < sec_sz; off += M_GPU_PAGE) {
+					if (!ml_map_page_in(ml_as0_root, (uint64_t)va_s + off, kvtophys(mem + off), attr)) return;
 				}
+				ml_remember(va_s, sec_sz, mem);
+				if (is_shared) { ml_shared_kva = mem; ml_shared_va_gpu = va_s; ml_shared_size = sec_sz; }
+				if (va_e > max_va_end) max_va_end = va_e;
 			}
-			if (is_shared) {
-				m->shared_va = mem_va;
-				m->shared_gpu_va = va_s;
-				m->shared_size = sec_sz;
-			}
-			darwin_say("mali: mt6899: mapped %#08x..%#08x (%uK) d=%#x f=%#x%s\n",
-			    va_s, va_e, sec_sz >> 10, dlen, flags, is_shared ? " SHARED" : "");
 		}
 		p += esize;
 	}
+	if (ml_shared_kva == 0) { ml_say("mali: no SHARED section!\n"); return; }
 
-	if (m->shared_va == 0) {
-		darwin_say("mali: mt6899: no SHARED section found!\n");
-		return;
-	}
-
-	/* Enable AS0 (exact panthor_mmu.c mair_to_memattr for AttrIndx 0=WB/SH_CPU_INNER, 1=NC) */
-	va_bits = mmuf & 0xffu;
-	if (va_bits == 0 || va_bits > 48) {
-		va_bits = 48;
-	}
-	memattr = 0x9fULL | (0x4cULL << 8);
-	transcfg = (2ULL << 24) | (1ULL << 30) | 6ULL | ((uint64_t)(55u - va_bits) << 6);
-	transtab = m->l0_pa;
-
-	mali_wr(m->regs, M_AS_COMMAND(0), M_AS_CMD_FLUSH_MEM);
-	delay_for_interval(1, NSEC_PER_MSEC);
-	mali_wr(m->regs, M_AS_TRANSTAB_LO(0), (uint32_t)transtab);
-	mali_wr(m->regs, M_AS_TRANSTAB_HI(0), (uint32_t)(transtab >> 32));
-	mali_wr(m->regs, M_AS_MEMATTR_LO(0), (uint32_t)memattr);
-	mali_wr(m->regs, M_AS_MEMATTR_HI(0), (uint32_t)(memattr >> 32));
-	mali_wr(m->regs, M_AS_TRANSCFG_LO(0), (uint32_t)transcfg);
-	mali_wr(m->regs, M_AS_TRANSCFG_HI(0), (uint32_t)(transcfg >> 32));
-	mali_wr(m->regs, M_AS_COMMAND(0), M_AS_CMD_UPDATE);
-	for (i = 0; i < 50; i++) {
-		if ((mali_rd(m->regs, M_AS_STATUS(0)) & 1u) == 0) {
-			break;
+	/* Map MCU pool right above FW sections (stays strictly inside MCU 28-bit VA window). */
+	ml_mcu_base = (max_va_end + 0xfffffu) & ~0xfffffu;
+	ml_mcu_next = ml_mcu_base;
+	ml_mcu_pool = ml_gpu_mem(M_MCU_POOL_SIZE);
+	if (ml_mcu_pool == 0) return;
+	ml_to_gpu((void *)ml_mcu_pool, M_MCU_POOL_SIZE);
+	for (uint32_t off = 0; off < M_MCU_POOL_SIZE; off += M_GPU_PAGE) {
+		if (!ml_map_page_in(ml_as0_root, (uint64_t)ml_mcu_base + off, kvtophys(ml_mcu_pool + off),
+		    M_PTE_RW | M_PTE_NX | (M_ATTR_CACHED << 2))) {
+			return;
 		}
-		delay_for_interval(100, NSEC_PER_USEC);
 	}
-	darwin_say("mali: mt6899: AS0 enabled (pts=%u va_bits=%u ttbr=%#llx st=%#x)\n",
-	    g_mali_ptd.count, va_bits, (unsigned long long)transtab, mali_rd(m->regs, M_AS_STATUS(0)));
+	ml_remember(ml_mcu_base, M_MCU_POOL_SIZE, ml_mcu_pool);
 
-	/* Clear IRQs and boot CSF v3.6 MCU! */
-	mali_wr(m->regs, M_JOB_INT_CLEAR, 0xffffffffu);
-	mali_wr(m->regs, M_MMU_INT_CLEAR, 0xffffffffu);
-	mali_wr(m->regs, M_GPU_INT_CLEAR, 0xffffffffu);
-	mali_wr(m->regs, M_JOB_INT_MASK, 0xffffffffu);
-	mali_wr(m->regs, M_MMU_INT_MASK, 0xffffffffu);
-
-	mali_wr(m->regs, M_MCU_CONTROL, M_MCU_CTL_AUTO);
-	for (i = 0; i < 500; i++) {
-		uint32_t jraw = mali_rd(m->regs, M_JOB_INT_RAWSTAT);
-		uint32_t mraw = mali_rd(m->regs, M_MMU_INT_RAWSTAT);
-
-		if (jraw & M_JOB_INT_GLOBAL_IF) {
-			m->fw_booted = true;
-			break;
-		}
-		if (mraw != 0 || mali_rd(m->regs, M_MCU_STATUS) == 3u) {
-			break;
-		}
+	ml_as_program(0, ml_as0_root);
+	ml_wr(M_JOB_INT_CLEAR, 0xffffffffu);
+	ml_wr(M_MMU_INT_CLEAR, 0xffffffffu);
+	ml_wr(M_GPU_INT_CLEAR, 0xffffffffu);
+	ml_wr(M_JOB_INT_MASK, 0xffffffffu);
+	ml_wr(M_MMU_INT_MASK, 0xffffffffu);
+	ml_wr(M_MCU_CONTROL, M_MCU_CTL_AUTO);
+	bool booted = false;
+	for (unsigned i = 0; i < 500; i++) {
+		if (ml_rd(M_JOB_INT_RAWSTAT) & M_JOB_INT_GLOBAL_IF) { booted = true; break; }
+		if (ml_rd(M_MMU_INT_RAWSTAT) != 0 || ml_rd(M_MCU_STATUS) == 3u) break;
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-
-	darwin_say("mali: mt6899: MCU wait=%ums booted=%u status=%u job=%#x mmu=%#x gpu=%#x\n",
-	    i, (unsigned)m->fw_booted, mali_rd(m->regs, M_MCU_STATUS),
-	    mali_rd(m->regs, M_JOB_INT_RAWSTAT),
-	    mali_rd(m->regs, M_MMU_INT_RAWSTAT),
-	    mali_rd(m->regs, M_GPU_INT_RAWSTAT));
-
-	if (!m->fw_booted) {
-		darwin_say("mali: mt6899: fault as0_st=%#x addr=%#x%08x gpu_flt=%#x\n",
-		    mali_rd(m->regs, M_AS_STATUS(0)),
-		    mali_rd(m->regs, M_AS_FAULTADDR_HI(0)),
-		    mali_rd(m->regs, M_AS_FAULTADDR_LO(0)),
-		    mali_rd(m->regs, M_GPU_FAULT_STATUS));
+	if (!booted) {
+		ml_say("mali: MCU boot fail st=%u mmu=%#x gpu=%#x\n",
+		    ml_rd(M_MCU_STATUS), ml_rd(M_MMU_INT_RAWSTAT), ml_rd(M_GPU_INT_RAWSTAT));
 		return;
 	}
+	ml_from_gpu((void *)ml_shared_kva, ml_shared_size);
+	ml_glb_ctl = (uint32_t *)ml_shared_kva;
+	ml_glb_in = (volatile uint32_t *)ml_kaddr(ml_glb_ctl[M_GLB_INPUT_VA_W]);
+	ml_glb_out = (volatile uint32_t *)ml_kaddr(ml_glb_ctl[M_GLB_OUTPUT_VA_W]);
+	if (ml_glb_in == NULL || ml_glb_out == NULL) { ml_say("mali: GLB pointers invalid!\n"); return; }
 
-	/* Invalidate CPU cache on shared section before reading GLB control block */
-	mali_flush_poc(m->shared_va, m->shared_size);
-	glb_ver  = *(volatile uint32_t *)(m->shared_va + 0x00);
-	glb_feat = *(volatile uint32_t *)(m->shared_va + 0x04);
-	glb_in   = *(volatile uint32_t *)(m->shared_va + 0x08);
-	glb_out  = *(volatile uint32_t *)(m->shared_va + 0x0c);
-	glb_gnum = *(volatile uint32_t *)(m->shared_va + 0x10);
-	glb_gstr = *(volatile uint32_t *)(m->shared_va + 0x14);
-	darwin_say("mali: mt6899: GLB ver=%#x feat=%#x in=%#x out=%#x groups=%u stride=%#x\n",
-	    glb_ver, glb_feat, glb_in, glb_out, glb_gnum, glb_gstr);
+	ml_wr(M_JOB_INT_CLEAR, M_JOB_INT_GLOBAL_IF);
+	uint32_t ack0 = ml_glb_out[0], req = ml_glb_in[0];
+	ml_glb_in[6] = ml_shader_present;
+	ml_glb_in[7] = 0;
+	ml_glb_in[1] = M_GLB_REQ_PING | M_GLB_REQ_CFG_ALLOC_EN;
+	ml_glb_in[0] = ((ack0 ^ (M_GLB_REQ_PING | M_GLB_REQ_CFG_ALLOC_EN)) & (M_GLB_REQ_PING | M_GLB_REQ_CFG_ALLOC_EN)) |
+	    (req & ~(M_GLB_REQ_PING | M_GLB_REQ_CFG_ALLOC_EN));
+	ml_to_gpu(ml_glb_in, 64);
+	ml_ring_db(0);
+	bool ping_ok = ml_acked(&ml_glb_in[0], &ml_glb_out[0], M_GLB_REQ_PING, 200);
+	ml_say("mali: GLB_PING %s groups=%u mcu_pool=%#x\n",
+	    ping_ok ? "OK" : "TIMEOUT", ml_glb_ctl[M_GLB_GROUP_NUM_W], ml_mcu_base);
+	if (!ping_ok) return;
 
-	/* Live 2-way handshake: toggle GLB_PING + ring CSF doorbell 0! */
-	if (glb_in >= m->shared_gpu_va && glb_out >= m->shared_gpu_va &&
-	    (glb_in - m->shared_gpu_va) + 64u <= m->shared_size &&
-	    (glb_out - m->shared_gpu_va) + 64u <= m->shared_size) {
-		volatile uint32_t *in_p  = (volatile uint32_t *)(m->shared_va + (glb_in  - m->shared_gpu_va));
-		volatile uint32_t *out_p = (volatile uint32_t *)(m->shared_va + (glb_out - m->shared_gpu_va));
-		uint32_t req, ack0, ack1 = 0;
-
-		mali_wr(m->regs, M_JOB_INT_CLEAR, M_JOB_INT_GLOBAL_IF);
-		ack0 = out_p[0];
-		req = in_p[0];
-		/* Set core_en_mask = shader_present, toggle GLB_PING */
-		in_p[6] = m->shader_present;
-		in_p[7] = 0;
-		in_p[1] = M_GLB_PING | M_GLB_CFG_ALLOC_EN;
-		in_p[0] = ((ack0 ^ (M_GLB_PING | M_GLB_CFG_ALLOC_EN)) & (M_GLB_PING | M_GLB_CFG_ALLOC_EN)) |
-		          (req & ~(M_GLB_PING | M_GLB_CFG_ALLOC_EN));
-		mali_flush_poc((vm_offset_t)in_p, 64);
-		mali_wr(m->regs, M_CSF_DOORBELL(0), 1u);
-
-		for (i = 0; i < 200; i++) {
-			mali_flush_poc((vm_offset_t)out_p, 64);
-			ack1 = out_p[0];
-			if (((ack1 ^ ack0) & M_GLB_PING) != 0) {
-				break;
-			}
-			delay_for_interval(1, NSEC_PER_MSEC);
-		}
-		darwin_say("mali: mt6899: GLB_PING %s in %ums (ack %#x -> %#x, req=%#x)\n",
-		    (((ack1 ^ ack0) & M_GLB_PING) != 0) ? "ACK OK!!" : "TIMEOUT",
-		    i, ack0, ack1, in_p[0]);
-	}
-	mali_say("mali: mt6899: === END ===\n");
+	ml_kept = true;
+	klee_gpu_start();
+	ml_say("mali: mt6899: HakiosGPU (panthor) READY!\n");
 }
-#undef darwin_say
 
 #endif /* _DARWIN_MALI_MT6899_H */
