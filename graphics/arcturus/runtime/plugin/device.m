@@ -51,6 +51,20 @@ hm_open_device(void)
 			atomic_store(&on_gpu, !arcturus_engine_on_processor(gpu));
 			return gpu;
 		}
+		if (strstr(args, "metal_mali=1") != NULL && strstr(args, "metal_all=1") == NULL &&
+		    (getprogname() == NULL || strcmp(getprogname(), "backboardd") != 0)) {
+			HM_ONCE("metal_mali=1: skipping %s (backboardd owns /dev/darwin-mali)\n",
+			    getprogname() ? getprogname() : "?");
+			return NULL;
+		}
+		arcturus_engine_device *mali = arcturus_engine_open_mali();
+
+		if (mali != NULL) {
+			(void)arcturus_engine_processor_threads(args);
+			HM_ONCE("Mali-G720 MC8 (/dev/darwin-mali) opened (chip %#llx)\n",
+			    (unsigned long long)arcturus_engine_gpu_id(mali));
+			return mali;
+		}
 		if (choice == 0 || atomic_load(&on_gpu)) {
 			return NULL;
 		}
@@ -195,7 +209,9 @@ HM_REFUSES_OUT_LOUD
 	}
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
-	_name = arcturus_engine_on_processor(_gpu)
+	_name = arcturus_engine_on_mali(_gpu)
+	    ? [[NSString alloc] initWithFormat:@"Mali-G720 MC8 (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)]
+	    : arcturus_engine_on_processor(_gpu)
 	    ? [[NSString alloc] initWithString:@"Processor (Arcturus Engine 2.0)"]
 	    : [[NSString alloc] initWithFormat:@"Adreno (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
@@ -211,6 +227,9 @@ HM_REFUSES_OUT_LOUD
 		 [_name UTF8String], (unsigned)port,
 		 arcturus_engine_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
 		 _targetName);
+	if (arcturus_engine_on_mali(_gpu)) {
+		hm_print("Mali-G720 ACTIVE in %s (chip %#llx)\n", getprogname(), (unsigned long long)arcturus_engine_gpu_id(_gpu));
+	}
 	hmd_install();
 	return self;
 }

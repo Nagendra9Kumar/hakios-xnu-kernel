@@ -37,6 +37,7 @@ Target target() {
 }
 void setTarget(const Target& t) { gTarget.store(uint64_t(t.executor) << 32 | t.chip, std::memory_order_relaxed); }
 bool adrenoServed(uint32_t chip) { return chip == a6xx::kChipId; }
+bool maliServed(uint32_t chip) { return chip == kMaliG720Id; }
 
 void (*stageLookedUp)() = nullptr;
 
@@ -126,7 +127,13 @@ bool refuse(std::string* why, const std::string& text) {
     return false;
 }
 
-Backend* backend() { return target().executor == Executor::kProcessor ? processorBackend() : adrenoBackend(); }
+Backend* backend() {
+    switch (target().executor) {
+    case Executor::kProcessor: return processorBackend();
+    case Executor::kMali: return maliBackend();
+    default: return adrenoBackend();
+    }
+}
 
 // ARCTURUS_ENGINE_PHASES=1: each phase of a stage's compile timed, on standard error (where a specialisation's time goes)
 void phase(const char* what) {
@@ -423,7 +430,11 @@ bool dropUnreadScratch(nir_shader* nir) {
                 }
             }
         }
+#ifdef ARCTURUS_ENGINE_MALI
+        nir_progress(true, impl, nir_metadata_control_flow);
+#else
         nir_metadata_preserve(impl, nir_metadata_control_flow);
+#endif
     }
     nir->scratch_size = 0;
     nir_opt_dce(nir);
@@ -542,7 +553,11 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
     // takes rounds of this. nir_copy_prop's own answer does not count: on CoreAnimation's uber shader it says it made
     // progress every time, 21 000 rounds and on)
     for (bool progress = known != nullptr; progress;) {
+#ifdef ARCTURUS_ENGINE_MALI
+        nir_opt_copy_prop(t.nir);
+#else
         nir_copy_prop(t.nir);
+#endif
         progress = nir_opt_constant_folding(t.nir);
         progress = nir_shader_intrinsics_pass(t.nir, foldKnownLoad, nir_metadata_control_flow, const_cast<KnownBuffer*>(known)) || progress;
     }
@@ -553,7 +568,11 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         for (bool progress = true; progress;) {
             progress = nir_opt_dead_cf(t.nir);
             progress = nir_opt_dce(t.nir) || progress;
+#ifdef ARCTURUS_ENGINE_MALI
+            progress = nir_opt_copy_prop(t.nir) || progress;
+#else
             progress = nir_copy_prop(t.nir) || progress;
+#endif
             progress = nir_opt_constant_folding(t.nir) || progress;
         }
         // (the local arrays of the branches gone: the front end makes an alloca load_scratch and store_scratch, and a
@@ -1140,7 +1159,11 @@ bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionCon
     while (!work.empty()) {
         nir_def* def = work.back();
         work.pop_back();
+#ifdef ARCTURUS_ENGINE_MALI
+        nir_instr* parent = nir_def_instr(def);
+#else
         nir_instr* parent = def->parent_instr;
+#endif
         if (parent->type == nir_instr_type_alu) {
             nir_alu_instr* alu = nir_instr_as_alu(parent);
             for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) want(alu->src[i].src);
@@ -1635,7 +1658,11 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         refuse(why, name + " is an air.visible function, not a vertex or fragment stage");
         return nullptr;
     default:
+#ifdef ARCTURUS_ENGINE_MALI
+        refuse(why, name + " is a " + mesa_shader_stage_name(t.nir->info.stage) + " shader: only vertex and fragment stages are compiled here");
+#else
         refuse(why, name + " is a " + gl_shader_stage_name(t.nir->info.stage) + " shader: only vertex and fragment stages are compiled here");
+#endif
         return nullptr;
     }
     auto out = std::make_unique<CompiledStage>();

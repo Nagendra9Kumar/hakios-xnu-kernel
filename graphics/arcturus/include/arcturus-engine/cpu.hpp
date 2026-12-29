@@ -222,7 +222,7 @@ struct alignas(64) Batch {
     uint32_t pc = 0, mask = 0, depth = 0, turns = 0;
     struct Frame {
         uint32_t other, joined, kind;
-    } frames[64];
+    } frames[256];
 };
 // the part that is the same for a whole draw, into the slots of one thread's register file
 void runPreamble(Batch& b);

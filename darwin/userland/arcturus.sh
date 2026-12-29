@@ -12,12 +12,19 @@ source "$RN/userland/env.sh"
 M=$IOS_REPO/graphics/arcturus
 export IOS_ARCH=arm64e
 mkdir -p "$OBJ"
-"$M/tools/mk-mesa.sh" > "$OBJ/mk-mesa.log" 2>&1 || { tail -20 "$OBJ/mk-mesa.log" >&2; exit 1; }
-make -s -C "$M" ios MESA=1 IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" -j"$(nproc)"
+if [ "${MALI:-}" = "1" ]; then
+	test -s "$XNUDEPS/build/mesa/build-$IOS_ARCH/src/compiler/air/libair.a" || {
+		echo "arcturus.sh: MALI=1 needs Mesa 26.2.5 Panfrost build in $XNUDEPS/build/mesa/build-$IOS_ARCH" >&2
+		exit 1
+	}
+else
+	"$M/tools/mk-mesa.sh" > "$OBJ/mk-mesa.log" 2>&1 || { tail -20 "$OBJ/mk-mesa.log" >&2; exit 1; }
+fi
+make -s -C "$M" ios MESA=1 ${MALI:+MALI=$MALI} IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" -j"$(nproc)"
 TMPMK=$(mktemp /tmp/arcturus-mesa-libs.XXXXXX.mk)
 trap 'rm -f "$TMPMK"' EXIT
 printf 'include tools/compiler.mk\nprint:\n\t@echo $(ARCTURUS_ENGINE_IOS_MESA_LIBS)\n' > "$TMPMK"
-MESA_LIBS=$(make -s -C "$M" -f "$TMPMK" IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" print)
+MESA_LIBS=$(make -s -C "$M" -f "$TMPMK" ${MALI:+MALI=$MALI} IOS_ARCH=$IOS_ARCH XNUDEPS="$XNUDEPS" print)
 # the plug-in's parts, a file each, side by side
 PARTS=$(mktemp -d)
 trap 'rm -rf "$TMPMK" "$PARTS"' EXIT

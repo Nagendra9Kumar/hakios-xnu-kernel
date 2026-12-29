@@ -9,12 +9,14 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #include <pthread.h>
+#include <sys/sysctl.h>
 #endif
 
 #include <dirent.h>
 #include <stdlib.h>
 
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -25,6 +27,10 @@
 #include "arcturus-engine/compiler.hpp"
 #include "arcturus-engine/cpu.hpp"
 #include "arcturus-engine/target.hpp"
+#ifdef ARCTURUS_ENGINE_MALI
+#include "arcturus-engine/mali_exec.hpp"
+#include "mali_transport.hpp"
+#endif
 #include "arcturus-engine/fake_gpu.hpp"
 #include "arcturus-engine/arcturus_engine.h"
 #include "arcturus-engine/a6xx.hpp"
@@ -153,14 +159,23 @@ struct arcturus_engine_library {
 };
 struct arcturus_engine_kernel {
     std::shared_ptr<CompiledKernel> kernel;   // shared with every command buffer that dispatched it and has not completed
+#ifdef ARCTURUS_ENGINE_MALI
+    std::vector<uint8_t> csBitcode;
+#endif
 };
 struct arcturus_engine_queue {
     std::shared_ptr<CommandQueue> queue;   // (its command buffers hold it too: freed with the last of them)
     std::shared_ptr<Deferrer> deferrer;   // arcturus_engine_queue_set_deferred's; destroyed first (its thread drains)
+#ifdef ARCTURUS_ENGINE_MALI
+    Gpu* gpu = nullptr;
+#endif
     ~arcturus_engine_queue() { deferrer.reset(); }
 };
 struct arcturus_engine_cb {
     std::shared_ptr<CommandBuffer> cb;
+#ifdef ARCTURUS_ENGINE_MALI
+    Gpu* gpu = nullptr;
+#endif
     // arcturus_engine_cb_set_vertex_textures's tables, sticky as an encoder's state is: the texture objects held so that
     // what a later draw names is alive, the samplers copied (their four words are all a draw takes)
     std::vector<std::shared_ptr<Texture>> vsTextures;
@@ -184,6 +199,10 @@ struct arcturus_engine_sampler {
 struct arcturus_engine_program {
     std::shared_ptr<CompiledProgram> program;   // shared with every command buffer that drew with it and has not completed
     unsigned color = 0;                         // the colour format it was linked for (arcturus_engine_program_specialize links again)
+#ifdef ARCTURUS_ENGINE_MALI
+    std::vector<uint8_t> vsBitcode;
+    std::vector<uint8_t> fsBitcode;
+#endif
 };
 
 namespace {
@@ -381,6 +400,49 @@ arcturus_engine_device* arcturus_engine_open_processor(void) {
     d->gpu->setPoolEnabled(true);
     return d;
 }
+
+arcturus_engine_device* arcturus_engine_open_mali(void) {
+#ifdef ARCTURUS_ENGINE_MALI
+    std::string why;
+    std::unique_ptr<Transport> t = mali::openTransport(&why);
+    if (t == nullptr) {
+        failed(why.empty() ? "could not open /dev/darwin-mali" : why);
+        return nullptr;
+    }
+    // Keep Executor::kProcessor as the universal AIR fallback compiler while MaliTransport
+    // holds /dev/darwin-mali, reports chipId() = 0xc8700010, and dispatches Mali passes.
+    setTarget(Target{Executor::kProcessor, 0});
+    arcturus_engine_device* d = deviceOn(std::move(t));
+    d->gpu->setPoolEnabled(true);
+    return d;
+#else
+    failed("Mali-G720 backend is not linked in this build (build with MALI=1)");
+    return nullptr;
+#endif
+}
+
+bool arcturus_engine_on_mali(arcturus_engine_device* device) {
+    return device != nullptr && device->gpu->transport().isMali();
+}
+
+bool arcturus_engine_mali_stats(arcturus_engine_device* device, uint64_t out[7]) {
+#ifdef ARCTURUS_ENGINE_MALI
+    if (device == nullptr || out == nullptr) return false;
+    mali::Stats s;
+    if (!mali::queryStats(device->gpu->transport(), &s)) return false;
+    out[0] = s.computeHits;
+    out[1] = s.gfxHits;
+    out[2] = s.fallbacks;
+    out[3] = s.errors;
+    out[4] = s.totalUs;
+    out[5] = s.cachedShaders;
+    out[6] = s.cachedSurfaces;
+    return true;
+#else
+    (void)device, (void)out;
+    return false;
+#endif
+}
 unsigned arcturus_engine_processor_threads(const char* bootargs) {
     static const char key[] = "metal_threads=";
     unsigned n = 0;
@@ -475,6 +537,58 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_stage_in(const vo
     return arcturus_engine_kernel_compile_bitcode_constants(bitcode, size, constants, count);
 }
 
+#ifdef ARCTURUS_ENGINE_MALI
+static bool maliAccelEnabled() {
+    static const bool on = [] {
+        const char* env = getenv("ARCTURUS_ENGINE_MALI_ACCEL");
+        if (env != nullptr && env[0] != 0) return strcmp(env, "0") != 0;
+#ifdef __APPLE__
+        char args[1024] = "";
+        size_t sz = sizeof(args) - 1;
+        if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) == 0) {
+            static const char key[] = "metal_mali=1";
+            for (const char* at = args; (at = strstr(at, key)) != nullptr; at += sizeof(key) - 1) {
+                const char end = at[sizeof(key) - 1];
+                if ((at == args || at[-1] == ' ') && (end == 0 || end == ' ')) return true;
+            }
+        }
+#endif
+        return false;
+    }();
+    return on;
+}
+
+static bool maliPixelFmt(PixelFormat f, enum mali_pixel_fmt* out) {
+    switch (f) {
+    case PixelFormat::kRGBA8Unorm:
+    case PixelFormat::kRGBA8UnormSrgb: *out = MALI_FMT_RGBA8_UNORM; return true;
+    case PixelFormat::kBGRA8Unorm:
+    case PixelFormat::kBGRA8UnormSrgb: *out = MALI_FMT_BGRA8_UNORM; return true;
+    case PixelFormat::kR8Unorm:         *out = MALI_FMT_R8_UNORM;    return true;
+    case PixelFormat::kRGBA16Float:     *out = MALI_FMT_RGBA16_FLOAT; return true;
+    default: return false;
+    }
+}
+
+static bool maliBlendKind(const ColorBlend& b, enum mali_blend_kind* out) {
+    if (!b.enabled) { *out = MALI_BLEND_OPAQUE; return true; }
+    if (b.writeMask != 0xf || b.rgbOp != 0 || b.alphaOp != 0) return false;
+    if (b.srcRgb == 1 && b.dstRgb == 0 && b.srcAlpha == 1 && b.dstAlpha == 0) {
+        *out = MALI_BLEND_OPAQUE; return true;
+    }
+    if (b.srcRgb == 4 && b.dstRgb == 5 && (b.srcAlpha == 1 || b.srcAlpha == 4) && b.dstAlpha == 5) {
+        *out = MALI_BLEND_ALPHA; return true;
+    }
+    if (b.srcRgb == 1 && b.dstRgb == 5 && b.srcAlpha == 1 && b.dstAlpha == 5) {
+        *out = MALI_BLEND_PREMUL; return true;
+    }
+    if (b.srcRgb == 1 && b.dstRgb == 1 && b.srcAlpha == 1 && b.dstAlpha == 1) {
+        *out = MALI_BLEND_ADD; return true;
+    }
+    return false;
+}
+#endif
+
 arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count) {
     std::string why;
     std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count));
@@ -484,6 +598,12 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_constants(const v
     }
     auto* r = new arcturus_engine_kernel;
     r->kernel = std::move(k);
+#ifdef ARCTURUS_ENGINE_MALI
+    if (maliAccelEnabled() && bitcode != nullptr && size != 0) {
+        const auto* b = static_cast<const uint8_t*>(bitcode);
+        r->csBitcode.assign(b, b + size);
+    }
+#endif
     return r;
 }
 
@@ -1029,6 +1149,9 @@ arcturus_engine_queue* arcturus_engine_queue_new(arcturus_engine_device* d) {
     }
     auto* r = new arcturus_engine_queue;
     r->queue = std::move(q);
+#ifdef ARCTURUS_ENGINE_MALI
+    r->gpu = d->gpu.get();
+#endif
     return r;
 }
 
@@ -1048,6 +1171,9 @@ arcturus_engine_cb* arcturus_engine_cb_new(arcturus_engine_queue* q) {
     auto* r = new arcturus_engine_cb;
     r->cb = q->queue->commandBuffer();
     r->deferrer = q->deferrer;
+#ifdef ARCTURUS_ENGINE_MALI
+    r->gpu = q->gpu;
+#endif
     return r;
 }
 
@@ -1364,6 +1490,65 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
                               arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
     const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
+#ifdef ARCTURUS_ENGINE_MALI
+    if (maliAccelEnabled() && cb->gpu != nullptr && cb->gpu->transport().isMali()) {
+        bool eligible = k != nullptr && !k->csBitcode.empty() &&
+                        textureCount == 0 && samplerCount == 0 &&
+                        count <= MALI_MAX_BUF_SLOTS;
+        mali::ComputeInputs ci{};
+        constexpr uint64_t kMaxBufUpload = 1u * 1024u * 1024u;
+        if (eligible) {
+            for (unsigned i = 0; i < count; i++) {
+                if (buffers == nullptr || buffers[i] == nullptr) continue;
+                const uint64_t off = offsets != nullptr ? offsets[i] : 0;
+                const uint64_t len = buffers[i]->buffer->length();
+                void* ptr = buffers[i]->buffer->contents();
+                if (ptr == nullptr || off >= len || (len - off) > kMaxBufUpload) {
+                    eligible = false;
+                    break;
+                }
+                uint8_t* p = static_cast<uint8_t*>(ptr) + off;
+                ci.bufs[i] = { p, len - off };
+                ci.writeBack[i] = true;
+                ci.outPtrs[i] = p;
+            }
+        }
+        if (eligible) {
+            mali_compute_job cj{};
+            cj.grid[0] = g[0] ? g[0] : 1u;
+            cj.grid[1] = g[1] ? g[1] : 1u;
+            cj.grid[2] = g[2] ? g[2] : 1u;
+            cj.wg[0] = t[0] ? t[0] : 64u;
+            cj.wg[1] = t[1] ? t[1] : 1u;
+            cj.wg[2] = t[2] ? t[2] : 1u;
+            std::string mwhy;
+            uint32_t us = 0;
+            if (mali::runComputeJob(cb->gpu->transport(), k->csBitcode.data(), k->csBitcode.size(),
+                                    &cj, &ci, &us, &mwhy) == 0) {
+                for (unsigned i = 0; i < count; i++) {
+                    if (buffers != nullptr && buffers[i] != nullptr) cb->cb->keep(buffers[i]->buffer);
+                }
+                cb->cb->keepAlive(k->kernel);
+                return 0;
+            }
+            static std::atomic<uint32_t> csErrLogs{0};
+            if (csErrLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                std::fprintf(stderr, "ArcturusEngine[mali]: cs-fallback %s: %s\n",
+                    k->kernel != nullptr ? k->kernel->name.c_str() : "?", mwhy.c_str());
+            }
+        } else {
+            static std::atomic<uint32_t> csSkipLogs{0};
+            if (csSkipLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                std::fprintf(stderr,
+                    "ArcturusEngine[mali]: cs-skip %s bc=%zu buf=%u tex=%u samp=%u\n",
+                    k != nullptr && k->kernel != nullptr ? k->kernel->name.c_str() : "?",
+                    k != nullptr ? k->csBitcode.size() : 0,
+                    count, textureCount, samplerCount);
+            }
+            mali::recordFallback(cb->gpu->transport());
+        }
+    }
+#endif
     return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
 }
@@ -1507,7 +1692,20 @@ arcturus_engine_program* newProgram(const void* vsBitcode, size_t vsSize, const 
         failed(why);
         return nullptr;
     }
-    return programOf(std::move(vs), std::move(fs), colorPixelFormat);
+    arcturus_engine_program* p = programOf(std::move(vs), std::move(fs), colorPixelFormat);
+#ifdef ARCTURUS_ENGINE_MALI
+    if (p != nullptr && maliAccelEnabled()) {
+        if (vsBitcode != nullptr && vsSize != 0) {
+            const auto* vb = static_cast<const uint8_t*>(vsBitcode);
+            p->vsBitcode.assign(vb, vb + vsSize);
+        }
+        if (fsBitcode != nullptr && fsSize != 0) {
+            const auto* fb = static_cast<const uint8_t*>(fsBitcode);
+            p->fsBitcode.assign(fb, fb + fsSize);
+        }
+    }
+#endif
+    return p;
 }
 }  // namespace
 
@@ -1873,6 +2071,262 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
             d.visibilityReset = pass->visibility_reset != 0;
         }
     }
+#ifdef ARCTURUS_ENGINE_MALI
+    if (maliAccelEnabled() && cb->gpu != nullptr && cb->gpu->transport().isMali()) {
+        enum mali_pixel_fmt fbFmt = MALI_FMT_BGRA8_UNORM;
+        enum mali_blend_kind blendKind = MALI_BLEND_OPAQUE;
+        const bool isIndexed = (indexBuffer != nullptr);
+        const uint32_t idxElemSize = isIndexed ? (indexType == 0 ? 2u : (indexType == 1 ? 4u : 0u)) : 0u;
+        const uint32_t fsOutCount = p->program->fs->stage.numColorOutputs;
+        char skipWhy[160] = {};
+        auto skipWith = [&](const char* fmt, ...) -> bool {
+            if (skipWhy[0] == '\0') {
+                va_list ap;
+                va_start(ap, fmt);
+                std::vsnprintf(skipWhy, sizeof(skipWhy), fmt, ap);
+                va_end(ap);
+            }
+            return false;
+        };
+        bool eligible = true;
+        if (p->vsBitcode.empty() || p->fsBitcode.empty()) {
+            eligible = skipWith("no_bitcode(vs=%zu,fs=%zu)", p->vsBitcode.size(), p->fsBitcode.size());
+        } else if (rp.color0 == nullptr || rp.color0->surface() == 0) {
+            eligible = skipWith("no_surface");
+        } else if (rp.color0->width() == 0 || rp.color0->height() == 0) {
+            eligible = skipWith("zero_fb(%ux%u)", rp.color0->width(), rp.color0->height());
+        } else if (rp.level != 0 || rp.slice != 0) {
+            eligible = skipWith("mip_slice(lvl=%u,sl=%u)", rp.level, rp.slice);
+        } else if (rp.depth != nullptr) {
+            eligible = skipWith("depth");
+        } else if (rp.stencil != nullptr) {
+            eligible = skipWith("stencil");
+        } else if (rp.resolve != nullptr) {
+            eligible = skipWith("resolve");
+        } else if (indirect != nullptr) {
+            eligible = skipWith("indirect");
+        } else if (vertexCount == 0) {
+            eligible = skipWith("zero_verts");
+        } else if (baseInstance != 0) {
+            eligible = skipWith("base_instance(%u)", baseInstance);
+        } else if (isIndexed && baseVertex < 0) {
+            eligible = skipWith("neg_base_vertex(%d)", baseVertex);
+        } else if (isIndexed && idxElemSize == 0u) {
+            eligible = skipWith("bad_index_type(%u)", indexType);
+        } else if (vsCount > MALI_MAX_BUF_SLOTS) {
+            eligible = skipWith("vs_buf_count(%u)", vsCount);
+        } else if (fsCount > MALI_MAX_BUF_SLOTS) {
+            eligible = skipWith("fs_buf_count(%u)", fsCount);
+        } else if (fsTextureCount > MALI_MAX_TEX_SLOTS) {
+            eligible = skipWith("tex_count(%u)", fsTextureCount);
+        } else if (d.primitive != Primitive::kTriangle) {
+            eligible = skipWith("prim(%u)", unsigned(d.primitive));
+        } else if (p->program->program.samples != 1) {
+            eligible = skipWith("samples(%u)", p->program->program.samples);
+        } else if (!maliPixelFmt(rp.color0->format(), &fbFmt)) {
+            eligible = skipWith("fb_fmt(%u)", unsigned(rp.color0->format()));
+        } else if (!maliBlendKind(p->program->program.blend, &blendKind)) {
+            const ColorBlend& b = p->program->program.blend;
+            eligible = skipWith("blend(en=%d,op=%u/%u,src=%u/%u,dst=%u/%u,mask=%#x)",
+                                b.enabled ? 1 : 0, b.rgbOp, b.alphaOp,
+                                b.srcRgb, b.srcAlpha, b.dstRgb, b.dstAlpha, b.writeMask);
+        }
+        for (int i = 0; eligible && i < 7; i++) {
+            if (rp.more[i].resolve != nullptr) {
+                eligible = skipWith("mrt_resolve(%d)", i + 1);
+            } else if (rp.more[i].texture != nullptr &&
+                       (fsOutCount > uint32_t(i + 1) || rp.more[i].load == LoadAction::kClear)) {
+                eligible = skipWith("mrt(slot=%d,load=%u,fsOut=%u)", i + 1, unsigned(rp.more[i].load), fsOutCount);
+            }
+        }
+        mali_vertex_desc vdesc{};
+        mali::GfxInputs mi{};
+        if (eligible && p->program->vs->stage.numAttributes > 0) {
+            const VertexDescriptor& vd = p->program->program.vertexDescriptor;
+            for (uint32_t i = 0; i < MALI_MAX_VERTEX_ATTRIBS; i++) {
+                vdesc.attrs[i].format = uint32_t(vd.attributes[i].format);
+                vdesc.attrs[i].offset = vd.attributes[i].offset;
+                vdesc.attrs[i].buffer_index = vd.attributes[i].bufferIndex;
+            }
+            for (uint32_t i = 0; i < MALI_MAX_VERTEX_BUFFERS; i++) {
+                vdesc.layouts[i].stride = vd.layouts[i].stride;
+                vdesc.layouts[i].step = uint32_t(vd.layouts[i].step);
+                vdesc.layouts[i].step_rate = vd.layouts[i].stepRate;
+            }
+            mi.vertexDesc = &vdesc;
+        }
+        if (eligible) {
+            constexpr uint64_t kMaxBufUpload = 1u * 1024u * 1024u;
+            for (unsigned i = 0; i < vsCount && eligible; i++) {
+                if (vsBuffers != nullptr && vsBuffers[i] != nullptr) {
+                    const uint64_t off = vsOffsets != nullptr ? vsOffsets[i] : 0;
+                    const uint64_t len = vsBuffers[i]->buffer->length();
+                    const void* ptr = vsBuffers[i]->buffer->contents();
+                    if (ptr == nullptr || off >= len || (len - off) > kMaxBufUpload) {
+                        eligible = skipWith("vs_buf[%u](ptr=%d,off=%llu,len=%llu)", i, ptr != nullptr ? 1 : 0,
+                                            (unsigned long long)off, (unsigned long long)len);
+                        break;
+                    }
+                    mi.vsBufs[i] = { static_cast<const uint8_t*>(ptr) + off, len - off };
+                }
+            }
+            for (unsigned i = 0; i < fsCount && eligible; i++) {
+                if (fsBuffers != nullptr && fsBuffers[i] != nullptr) {
+                    const uint64_t off = fsOffsets != nullptr ? fsOffsets[i] : 0;
+                    const uint64_t len = fsBuffers[i]->buffer->length();
+                    const void* ptr = fsBuffers[i]->buffer->contents();
+                    if (ptr == nullptr || off >= len || (len - off) > kMaxBufUpload) {
+                        eligible = skipWith("fs_buf[%u](ptr=%d,off=%llu,len=%llu)", i, ptr != nullptr ? 1 : 0,
+                                            (unsigned long long)off, (unsigned long long)len);
+                        break;
+                    }
+                    mi.fsBufs[i] = { static_cast<const uint8_t*>(ptr) + off, len - off };
+                }
+            }
+            if (eligible && isIndexed) {
+                const uint64_t idxBytes = uint64_t(vertexCount) * idxElemSize;
+                const uint64_t len = indexBuffer->buffer->length();
+                const void* ptr = indexBuffer->buffer->contents();
+                if (ptr == nullptr || indexOffset >= len || idxBytes == 0 || (len - indexOffset) < idxBytes) {
+                    eligible = skipWith("index_buf(ptr=%d,off=%llu,need=%llu,len=%llu)", ptr != nullptr ? 1 : 0,
+                                        (unsigned long long)indexOffset, (unsigned long long)idxBytes, (unsigned long long)len);
+                } else {
+                    mi.indexData = static_cast<const uint8_t*>(ptr) + indexOffset;
+                    mi.indexBytes = idxBytes;
+                    mi.indexElemSize = idxElemSize;
+                }
+            }
+            mi.numFsTex = fsTextureCount;
+            for (unsigned i = 0; i < fsTextureCount && eligible; i++) {
+                if (fsTextures == nullptr || fsTextures[i] == nullptr) continue;
+                const Texture& tx = *fsTextures[i]->texture;
+                enum mali_pixel_fmt tfmt = MALI_FMT_BGRA8_UNORM;
+                if (tx.type() != TextureType::k2D) {
+                    eligible = skipWith("tex[%u]_type(%u)", i, unsigned(tx.type()));
+                    break;
+                }
+                if (!maliPixelFmt(tx.format(), &tfmt)) {
+                    eligible = skipWith("tex[%u]_fmt(%u)", i, unsigned(tx.format()));
+                    break;
+                }
+                mali::TexInput& ti = mi.fsTex[i];
+                ti.width = tx.width();
+                ti.height = tx.height();
+                ti.fmt = tfmt;
+                if (!fsb.samplers.empty()) {
+                    const unsigned si = (i < fsb.samplers.size() && fsb.samplers[i] != nullptr) ? i : 0u;
+                    if (fsb.samplers[si] != nullptr) {
+                        ti.nearest = (fsb.samplers[si]->desc.magFilter == 0);
+                        ti.repeat = (fsb.samplers[si]->desc.sAddress == 2);
+                    }
+                }
+                if (tx.surface() != 0) {
+                    ti.surfaceId = tx.surface();
+                } else if (tx.buffer() != nullptr) {
+                    const TextureLevel lvl = tx.level(0);
+                    const uint8_t* rawBase = static_cast<const uint8_t*>(tx.buffer()->contents());
+                    const uint8_t* texBase = static_cast<const uint8_t*>(tx.contents());
+                    const uint64_t bufLen = tx.buffer()->length();
+                    const uint64_t texBytes = uint64_t(lvl.pitch) * lvl.height;
+                    if (rawBase == nullptr || texBase == nullptr || texBase < rawBase || lvl.pitch == 0 || lvl.height == 0) {
+                        eligible = skipWith("tex[%u]_cpu_null(p=%llu,h=%u)", i, (unsigned long long)lvl.pitch, lvl.height);
+                        break;
+                    }
+                    const uint64_t texOff = uint64_t(texBase - rawBase) + lvl.offset;
+                    if (texBytes > kMaxBufUpload || texOff > bufLen || texBytes > (bufLen - texOff)) {
+                        eligible = skipWith("tex[%u]_cpu_size(off=%llu,bytes=%llu,len=%llu)", i,
+                                            (unsigned long long)texOff, (unsigned long long)texBytes, (unsigned long long)bufLen);
+                        break;
+                    }
+                    ti.cpuData = texBase + lvl.offset;
+                    ti.stride = uint32_t(lvl.pitch);
+                } else {
+                    eligible = skipWith("tex[%u]_backing", i);
+                    break;
+                }
+            }
+        }
+        if (eligible) {
+            mali_gfx_job mj{};
+            mj.fb_width = rp.color0->width();
+            mj.fb_height = rp.color0->height();
+            mj.fb_stride = uint32_t(rp.color0->bytesPerRow());
+            mj.fb_format = fbFmt;
+            mj.blend = blendKind;
+            mj.do_clear = (rp.load == LoadAction::kClear) ? 1u : 0u;
+            if (mj.do_clear) {
+                for (int i = 0; i < 4; i++) {
+                    const double v = std::max(0.0, std::min(1.0, rp.clearColor[i]));
+                    mj.clear_rgba[i] = uint32_t(v * 255.0 + 0.5);
+                }
+            }
+            mj.vertex_count = vertexCount;
+            mj.instance_count = instanceCount ? instanceCount : 1u;
+            mj.first_vertex = isIndexed ? uint32_t(baseVertex) : vertexStart;
+            std::string mwhy;
+            uint32_t usA = 0, usB = 0;
+            static std::atomic<uint32_t> tryLogs{0};
+            const uint32_t tnum = tryLogs.fetch_add(1, std::memory_order_relaxed);
+            if (tnum < 6) {
+                std::fprintf(stderr, "ArcturusEngine[mali]: try #%u %s surf=%u %ux%u clr=%u v=%u i=%u tex=%u\n",
+                             tnum, p->program->name.c_str(), rp.color0->surface(),
+                             mj.fb_width, mj.fb_height, mj.do_clear, mj.vertex_count, mi.indexElemSize, mi.numFsTex);
+            }
+            if (mali::runGfxJob(cb->gpu->transport(), p->vsBitcode.data(), p->vsBitcode.size(),
+                                p->fsBitcode.data(), p->fsBitcode.size(),
+                                rp.color0->surface(), &mj, &mi, &usA, &usB, &mwhy) == 0) {
+                for (unsigned i = 0; i < vsCount; i++) if (vsBuffers != nullptr && vsBuffers[i] != nullptr) cb->cb->keep(vsBuffers[i]->buffer);
+                for (unsigned i = 0; i < fsCount; i++) if (fsBuffers != nullptr && fsBuffers[i] != nullptr) cb->cb->keep(fsBuffers[i]->buffer);
+                if (isIndexed) cb->cb->keep(indexBuffer->buffer);
+                cb->cb->keep(rp.color0->buffer());
+                keepPassAlive(cb, pass);
+                cb->cb->keepAlive(p->program);
+                for (unsigned i = 0; i < fsTextureCount; i++) {
+                    if (fsTextures != nullptr && fsTextures[i] != nullptr) cb->cb->keepAlive(fsTextures[i]->texture);
+                }
+                return 0;
+            }
+            static std::atomic<uint32_t> gfxErrLogs{0};
+            if (gfxErrLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+                std::fprintf(stderr, "ArcturusEngine[mali]: gfx-fallback %s: %s\n",
+                    p->program->name.c_str(), mwhy.c_str());
+            }
+        } else {
+            static std::mutex skipLogMu;
+            static std::string seenSkips[48];
+            static unsigned seenSkipCount = 0;
+            const std::string key = p->program->name + "|" + (skipWhy[0] ? skipWhy : "unknown");
+            bool shouldLog = false;
+            {
+                std::lock_guard<std::mutex> g(skipLogMu);
+                bool found = false;
+                for (unsigned i = 0; i < seenSkipCount; i++) {
+                    if (seenSkips[i] == key) { found = true; break; }
+                }
+                if (!found && seenSkipCount < 48) {
+                    seenSkips[seenSkipCount++] = key;
+                    shouldLog = true;
+                }
+            }
+            if (shouldLog) {
+                std::fprintf(stderr,
+                    "ArcturusEngine[mali]: skip %s why=%s vs=%zu fs=%zu surf=%u fmt=%u attr=%u vsBuf=%u fsBuf=%u tex=%u idx=%d idxType=%u prim=%u samp=%u d=%d mrt=%d fsOut=%u res=%d\n",
+                    p->program->name.c_str(), skipWhy[0] ? skipWhy : "unknown",
+                    p->vsBitcode.size(), p->fsBitcode.size(),
+                    rp.color0 != nullptr ? rp.color0->surface() : 0u,
+                    rp.color0 != nullptr ? unsigned(rp.color0->format()) : 0u,
+                    p->program->vs->stage.numAttributes,
+                    vsCount, fsCount, fsTextureCount, isIndexed ? 1 : 0, indexType,
+                    unsigned(d.primitive), p->program->program.samples,
+                    rp.depth != nullptr ? 1 : 0,
+                    rp.more[0].texture != nullptr ? 1 : 0,
+                    fsOutCount,
+                    rp.resolve != nullptr ? 1 : 0);
+            }
+            mali::recordFallback(cb->gpu->transport());
+        }
+    }
+#endif
     if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;

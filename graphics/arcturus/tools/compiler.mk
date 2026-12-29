@@ -25,10 +25,55 @@ include tools/kernels.mk
 endif
 
 # --- host ---------------------------------------------------------------------
+ifneq ($(strip $(MALI)),)
+# Mali-G720 (PAN_ARCH=12) uses Mesa 26.2.5 + Panfrost archives + libair.a.
+MALI_MESA_ROOT   ?= $(XNUDEPS)/build/mesa
+MESA_SRC          = $(MALI_MESA_ROOT)/mesa-26.2.5
+MESA_BUILD        = $(MALI_MESA_ROOT)/build-host
+MALI_ARCHIVE_PATHS = \
+	src/compiler/air/libair.a \
+	src/panfrost/compiler/libpanfrost_compiler.a \
+	src/panfrost/compiler/bifrost/libpanfrost_bifrost.a \
+	src/panfrost/compiler/bifrost/libpanfrost_bifrost_disasm.a \
+	src/panfrost/compiler/bifrost/valhall/libpanfrost_valhall_disasm.a \
+	src/panfrost/compiler/midgard/libpanfrost_midgard.a \
+	src/panfrost/compiler/midgard/libpanfrost_midgard_disasm.a \
+	src/panfrost/lib/libpanfrost_lib.a \
+	src/panfrost/lib/libpan-arch-v12.a \
+	src/panfrost/lib/libpan-format-v12.a \
+	src/panfrost/model/libpanfrost_model_lib.a \
+	src/panfrost/shared/libpanfrost_shared.a \
+	src/compiler/nir/libnir.a \
+	src/compiler/libcompiler.a \
+	src/util/libmesa_util.a \
+	src/util/libmesa_util_simd.a \
+	src/util/blake3/libblake3.a \
+	src/c11/impl/libmesa_util_c11.a
+MALI_MESA_DEFS := $(shell grep -s -m1 -A4 '^build src/compiler/air/libair.a.p/air_to_nir.c.o:' $(MESA_BUILD)/build.ninja \
+	| grep -m1 ' ARGS = ' | tr ' ' '\n' | grep '^-D' | tr '\n' ' ')
+MALI_MESA_INC = \
+	-isystem $(MESA_SRC)/src -isystem $(MESA_SRC)/include \
+	-isystem $(MESA_SRC)/src/compiler -isystem $(MESA_SRC)/src/compiler/nir \
+	-isystem $(MESA_SRC)/src/compiler/air \
+	-isystem $(MESA_SRC)/src/gallium/include \
+	-isystem $(MESA_SRC)/src/panfrost -isystem $(MESA_SRC)/src/panfrost/lib \
+	-isystem $(MESA_SRC)/src/panfrost/compiler -isystem $(MESA_SRC)/src/panfrost/model \
+	-isystem $(MESA_SRC)/src/panfrost/shared \
+	-isystem $(MESA_BUILD)/src -isystem $(MESA_BUILD)/src/compiler -isystem $(MESA_BUILD)/src/compiler/nir \
+	-isystem $(MESA_BUILD)/src/panfrost -isystem $(MESA_BUILD)/src/panfrost/lib \
+	-isystem $(MESA_BUILD)/src/panfrost/genxml -isystem $(MESA_BUILD)/src/panfrost/compiler
+ARCTURUS_ENGINE_MESA_CXXFLAGS = $(MALI_MESA_DEFS) $(MALI_MESA_INC) -DPAN_ARCH=12
+ifeq ($(shell uname),Darwin)
+ARCTURUS_ENGINE_MESA_LIBS = $(addprefix $(MESA_BUILD)/,$(MALI_ARCHIVE_PATHS)) -lz -lm -pthread
+else
+ARCTURUS_ENGINE_MESA_LIBS = -Wl,--start-group $(addprefix $(MESA_BUILD)/,$(MALI_ARCHIVE_PATHS)) -Wl,--end-group -lz -lm -pthread
+endif
+else
 # The front end's own include dir: `#include "nir_air.h"` as the Mesa tools do.
 ARCTURUS_ENGINE_MESA_CXXFLAGS = $(MESA_DEFS) $(MESA_INC) -isystem $(MESA_SRC)/src/compiler/air
 # libair first in the group: it needs nir and util, nothing needs it but the driver.
 ARCTURUS_ENGINE_MESA_LIBS = -Wl,--start-group $(MESA_BUILD)/src/compiler/air/libair.a $(MESA_ARCHIVES) -Wl,--end-group -lz -lm -pthread
+endif
 
 # --- iOS ----------------------------------------------------------------------
 # The cross build: Mesa built for arm64 iOS by darwin's tools/mk-mesa.sh (meson
@@ -38,6 +83,30 @@ ARCTURUS_ENGINE_MESA_LIBS = -Wl,--start-group $(MESA_BUILD)/src/compiler/air/lib
 # `ninja -C <build> src/compiler/air/libair.a` once after mk-mesa.sh. Override
 # IOS_MESA_SRC and IOS_MESA_BUILD for a build elsewhere.
 IOS_MESA_ROOT  ?= $(XNUDEPS)/build/mesa
+ifneq ($(strip $(MALI)),)
+IOS_MESA_SRC   ?= $(IOS_MESA_ROOT)/mesa-26.2.5
+IOS_MESA_BUILD ?= $(IOS_MESA_ROOT)/build-$(IOS_ARCH)
+IOS_MESA_DEFS := $(shell grep -s -m1 -A4 '^build src/compiler/air/libair.a.p/air_to_nir.c.o:' $(IOS_MESA_BUILD)/build.ninja \
+	| grep -m1 ' ARGS = ' | tr ' ' '\n' | grep '^-D' | tr '\n' ' ')
+ifeq ($(strip $(IOS_MESA_DEFS))$(strip $(MESA)),1)
+ifneq ($(filter ios darwin ios-compiler-smoke,$(MAKECMDGOALS)),)
+$(warning tools/compiler.mk: no -D set for the iOS Mali Mesa 26.2.5 build in $(IOS_MESA_BUILD)/build.ninja)
+endif
+endif
+IOS_MESA_INC = \
+	-isystem $(IOS_MESA_SRC)/src -isystem $(IOS_MESA_SRC)/include \
+	-isystem $(IOS_MESA_SRC)/src/compiler -isystem $(IOS_MESA_SRC)/src/compiler/nir \
+	-isystem $(IOS_MESA_SRC)/src/compiler/air \
+	-isystem $(IOS_MESA_SRC)/src/gallium/include \
+	-isystem $(IOS_MESA_SRC)/src/panfrost -isystem $(IOS_MESA_SRC)/src/panfrost/lib \
+	-isystem $(IOS_MESA_SRC)/src/panfrost/compiler -isystem $(IOS_MESA_SRC)/src/panfrost/model \
+	-isystem $(IOS_MESA_SRC)/src/panfrost/shared \
+	-isystem $(IOS_MESA_BUILD)/src -isystem $(IOS_MESA_BUILD)/src/compiler -isystem $(IOS_MESA_BUILD)/src/compiler/nir \
+	-isystem $(IOS_MESA_BUILD)/src/panfrost -isystem $(IOS_MESA_BUILD)/src/panfrost/lib \
+	-isystem $(IOS_MESA_BUILD)/src/panfrost/genxml -isystem $(IOS_MESA_BUILD)/src/panfrost/compiler
+ARCTURUS_ENGINE_IOS_MESA_CXXFLAGS = $(IOS_MESA_DEFS) $(IOS_MESA_INC) -DPAN_ARCH=12
+ARCTURUS_ENGINE_IOS_MESA_LIBS = $(addprefix $(IOS_MESA_BUILD)/,$(MALI_ARCHIVE_PATHS)) -lz -lm
+else
 IOS_MESA_SRC   ?= $(IOS_MESA_ROOT)/mesa-25.0.7
 IOS_MESA_BUILD ?= $(IOS_MESA_ROOT)/build-$(IOS_ARCH)
 
@@ -76,6 +145,7 @@ ARCTURUS_ENGINE_IOS_MESA_CXXFLAGS = $(IOS_MESA_DEFS) $(IOS_MESA_INC)
 # needs a framework -- those come with libfreedreno_drm, which the driver does
 # not link.
 ARCTURUS_ENGINE_IOS_MESA_LIBS = $(IOS_MESA_BUILD)/src/compiler/air/libair.a $(addprefix $(IOS_MESA_BUILD)/,$(MESA_ARCHIVE_PATHS)) -lz -lm
+endif
 
 # The cross compiler as the main Makefile names it; these are no-ops when it is
 # included from there, and let `make -f tools/compiler.mk` work alone.

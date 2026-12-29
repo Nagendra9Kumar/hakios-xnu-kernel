@@ -281,7 +281,7 @@ bool verify(const uint32_t* w, size_t count, std::string* why) {
     if (!starts[h.mainAt]) return bad("where it starts");
     bool ended = false;
     uint32_t depth = 0;
-    uint8_t kinds[64];
+    uint8_t kinds[256];
     for (uint32_t at = kHeaderWords; at < h.constantAt;) {
         const uint32_t op = w[at] & 0xffff;
         const char* s = kSignatures[op];
@@ -299,7 +299,7 @@ bool verify(const uint32_t* w, size_t count, std::string* why) {
         bool ok = true;
         switch (op) {
         case kIf: case kLoop:
-            ok = depth < 64;
+            ok = depth < 256;
             if (ok) kinds[depth++] = op == kLoop;
             break;
         case kElse: ok = depth != 0 && kinds[depth - 1] == 0; break;

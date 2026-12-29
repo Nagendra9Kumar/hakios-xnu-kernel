@@ -78,6 +78,7 @@ public:
 };
 Backend* adrenoBackend();      // compile_adreno.cpp
 Backend* processorBackend();   // cpu_compile.cpp
+Backend* maliBackend();        // compile_mali.cpp
 Backend* backend();            // target()'s
 
 // compiler.cpp's, which the executors' compilers use too

@@ -50,10 +50,14 @@ const nir_shader_compiler_options* nirOptions() {
         o.lower_flrp16 = o.lower_flrp32 = o.lower_flrp64 = true;
         o.lower_fmod = true;
         o.lower_isign = true;
+#ifndef ARCTURUS_ENGINE_MALI
         o.lower_ldexp = true;
+#endif
         o.lower_uadd_carry = o.lower_usub_borrow = true;
         o.lower_mul_2x32_64 = true;
+#ifndef ARCTURUS_ENGINE_MALI
         o.fuse_ffma16 = o.fuse_ffma32 = true;
+#endif
         o.lower_extract_byte = o.lower_extract_word = o.lower_insert_byte = o.lower_insert_word = true;
         o.lower_bitfield_insert = o.lower_bitfield_extract = true;
         o.lower_pack_half_2x16 = o.lower_pack_snorm_4x8 = o.lower_pack_snorm_2x16 = o.lower_pack_unorm_4x8 = o.lower_pack_unorm_2x16 = true;
@@ -73,7 +77,13 @@ const nir_shader_compiler_options* nirOptions() {
     return &options;
 }
 
+#ifdef ARCTURUS_ENGINE_MALI
+static inline nir_instr* cpu_def_instr(const nir_def* d) { return nir_def_instr(const_cast<nir_def*>(d)); }
+unsigned vec4Size(const struct glsl_type* type, bool) { return unsigned(glsl_count_vec4_slots(type, false, false)); }
+#else
+static inline nir_instr* cpu_def_instr(const nir_def* d) { return d->parent_instr; }
 int vec4Size(const struct glsl_type* type, bool) { return int(glsl_count_vec4_slots(type, false, false)); }
+#endif
 
 // an integer operation on 8 or 16 bits is worked out in 32 (a value is kept zero-extended: what does not care for the sign is left)
 unsigned intBits(const nir_instr* instr, void*) {
@@ -114,13 +124,23 @@ void optimize(nir_shader* nir) {
         progress = false;
         NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
         NIR_PASS(progress, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
+#ifdef ARCTURUS_ENGINE_MALI
+        NIR_PASS(progress, nir, nir_lower_phis_to_scalar, nullptr, nullptr);
+        NIR_PASS(progress, nir, nir_opt_copy_prop);
+#else
         NIR_PASS(progress, nir, nir_lower_phis_to_scalar, true);
         NIR_PASS(progress, nir, nir_copy_prop);
+#endif
         NIR_PASS(progress, nir, nir_opt_dce);
         NIR_PASS(progress, nir, nir_opt_cse);
         NIR_PASS(progress, nir, nir_opt_dead_cf);
         // (a short branch both ways of which are plain arithmetic is worked out both ways: a mask costs more)
+#ifdef ARCTURUS_ENGINE_MALI
+        const nir_opt_peephole_select_options peep_opts = { 12, true, true, false };
+        NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
+#else
         NIR_PASS(progress, nir, nir_opt_peephole_select, 12, true, true);
+#endif
         NIR_PASS(progress, nir, nir_opt_algebraic);
         NIR_PASS(progress, nir, nir_opt_constant_folding);
         NIR_PASS(progress, nir, nir_opt_undef);
@@ -128,7 +148,11 @@ void optimize(nir_shader* nir) {
         NIR_PASS(loops, nir, nir_opt_loop);
         if (loops) {
             progress = true;
+#ifdef ARCTURUS_ENGINE_MALI
+            NIR_PASS(progress, nir, nir_opt_copy_prop);
+#else
             NIR_PASS(progress, nir, nir_copy_prop);
+#endif
             NIR_PASS(progress, nir, nir_opt_dce);
         }
         NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_options(0));
@@ -216,8 +240,8 @@ struct Selector {
     Value& of(const nir_def* d, uint32_t c) { return value[indexOf(d, c)]; }
 
     static bool constantOf(const nir_def* d, uint32_t c, uint64_t* v) {
-        if (d->parent_instr->type != nir_instr_type_load_const) return false;
-        *v = nir_const_value_as_uint(nir_instr_as_load_const(d->parent_instr)->value[c], d->bit_size);
+        if (cpu_def_instr(d)->type != nir_instr_type_load_const) return false;
+        *v = nir_const_value_as_uint(nir_instr_as_load_const(cpu_def_instr(d))->value[c], d->bit_size);
         return true;
     }
     static float halfValue(uint32_t h) { return _mesa_half_to_float(uint16_t(h)); }
@@ -354,7 +378,7 @@ struct Selector {
         } state{this, true};
         nir_foreach_src(instr, [](nir_src* src, void* p) {
             State* st = static_cast<State*>(p);
-            if (src->ssa->parent_instr->type != nir_instr_type_load_const && !st->s->uniform[src->ssa->index]) st->all = false;
+            if (cpu_def_instr(src->ssa)->type != nir_instr_type_load_const && !st->s->uniform[src->ssa->index]) st->all = false;
             return true;
         }, &state);
         return state.all;
@@ -568,8 +592,10 @@ struct Selector {
             return setBits(d, 0, narrowed(d->bit_size > from ? extended(s[0]) : bits(s[0]), d->bit_size));
         case nir_op_pack_half_2x16_split:
             return setBits(d, 0, binary(kIor, unary(kF2h, flt(s[0])), withNumber(kIshlI, unary(kF2h, flt(s[1])), 16)));
+#ifndef ARCTURUS_ENGINE_MALI
         case nir_op_unpack_half_2x16_split_x: return setFloat(d, 0, unary(kH2f, withNumber(kIandI, bits(s[0]), 0xffff)));
         case nir_op_unpack_half_2x16_split_y: return setFloat(d, 0, unary(kH2f, withNumber(kUshrI, bits(s[0]), 16)));
+#endif
         case nir_op_pack_32_2x16_split: return setBits(d, 0, binary(kIor, bits(s[0]), withNumber(kIshlI, bits(s[1]), 16)));
         case nir_op_pack_32_2x16: {
             const nir_def* v = s[0].src.ssa;
@@ -704,8 +730,8 @@ struct Selector {
             *slot = constant(0), *number = uint32_t(v);
             return;
         }
-        if (d->parent_instr->type == nir_instr_type_alu) {
-            nir_alu_instr* a = nir_instr_as_alu(d->parent_instr);
+        if (cpu_def_instr(d)->type == nir_instr_type_alu) {
+            nir_alu_instr* a = nir_instr_as_alu(cpu_def_instr(d));
             for (uint32_t k = 0; k < 2 && a->op == nir_op_iadd && d->bit_size == 32; k++) {
                 if (constantOf(a->src[k].src.ssa, a->src[k].swizzle[0], &v)) {
                     *slot = bits(a->src[1 - k]), *number = uint32_t(v);
@@ -1047,7 +1073,7 @@ struct Selector {
         }
 
         case nir_intrinsic_load_input: return input(in, in->src[0], nullptr);
-        case nir_intrinsic_load_interpolated_input: return input(in, in->src[1], nir_instr_as_intrinsic(in->src[0].ssa->parent_instr));
+        case nir_intrinsic_load_interpolated_input: return input(in, in->src[1], nir_instr_as_intrinsic(cpu_def_instr(in->src[0].ssa)));
         case nir_intrinsic_load_barycentric_pixel: case nir_intrinsic_load_barycentric_centroid: case nir_intrinsic_load_barycentric_sample:
         case nir_intrinsic_load_barycentric_at_offset: case nir_intrinsic_load_barycentric_at_sample:
             return;   // (what reads it says how)
@@ -1374,7 +1400,11 @@ bool compileNir(nir_shader* nir, uint32_t samples, std::vector<uint32_t>* words,
     NIR_PASS(_, nir, nir_lower_system_values);
     nir_lower_compute_system_values_options sysvals{};
     NIR_PASS(_, nir, nir_lower_compute_system_values, &sysvals);
+#ifdef ARCTURUS_ENGINE_MALI
+    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, impl, nir_var_shader_out);
+#else
     NIR_PASS(_, nir, nir_lower_io_to_temporaries, impl, true, false);
+#endif
     NIR_PASS(_, nir, nir_lower_global_vars_to_local);
     NIR_PASS(_, nir, nir_split_var_copies);
     NIR_PASS(_, nir, nir_lower_var_copies);
@@ -1396,14 +1426,20 @@ bool compileNir(nir_shader* nir, uint32_t samples, std::vector<uint32_t>* words,
     NIR_PASS(_, nir, nir_lower_tex, &tex);
     optimize(nir);
     // what is still an array indexed at run time, in private memory
+#ifdef ARCTURUS_ENGINE_MALI
+    NIR_PASS(_, nir, nir_lower_vars_to_scratch, 0, scratchLayout, scratchLayout);
+#else
     NIR_PASS(_, nir, nir_lower_vars_to_scratch, nir_var_function_temp, 0, scratchLayout, scratchLayout);
+#endif
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_function_temp, nir_address_format_32bit_offset);
     nir_lower_subgroups_options groups{};
     groups.subgroup_size = kLanes;
     groups.ballot_bit_size = 32;
     groups.ballot_components = 1;
     groups.lower_to_scalar = true;
+#ifndef ARCTURUS_ENGINE_MALI
     groups.lower_vote_eq = true;
+#endif
     groups.lower_vote_bool_eq = true;
     groups.lower_subgroup_masks = true;
     groups.lower_inverse_ballot = true;
@@ -1422,15 +1458,24 @@ bool compileNir(nir_shader* nir, uint32_t samples, std::vector<uint32_t>* words,
         more = false;
         NIR_PASS(more, nir, nir_opt_algebraic_late);
         NIR_PASS(_, nir, nir_opt_constant_folding);
+#ifdef ARCTURUS_ENGINE_MALI
+        NIR_PASS(_, nir, nir_opt_copy_prop);
+#else
         NIR_PASS(_, nir, nir_copy_prop);
+#endif
         NIR_PASS(_, nir, nir_opt_dce);
         NIR_PASS(_, nir, nir_opt_cse);
     } while (more && ++turns < 20);
     NIR_PASS(_, nir, nir_lower_bit_size, intBits, nullptr);
     NIR_PASS(_, nir, nir_lower_alu_to_scalar, nullptr, nullptr);
     NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+#ifdef ARCTURUS_ENGINE_MALI
+    NIR_PASS(_, nir, nir_lower_phis_to_scalar, nullptr, nullptr);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+#else
     NIR_PASS(_, nir, nir_lower_phis_to_scalar, true);
     NIR_PASS(_, nir, nir_copy_prop);
+#endif
     NIR_PASS(_, nir, nir_opt_dce);
     const nir_move_options moves = nir_move_options(nir_move_const_undef | nir_move_comparisons | nir_move_copies | nir_move_load_ubo);
     // (nir_opt_sink looks for the nearest block over two others, and never ends when control does not reach one of them)

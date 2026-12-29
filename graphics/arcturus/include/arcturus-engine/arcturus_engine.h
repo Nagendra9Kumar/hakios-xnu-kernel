@@ -93,6 +93,11 @@ arcturus_engine_device *arcturus_engine_open_fake(void);
  * arcturus_engine_open() gives this one when the environment has ARCTURUS_ENGINE_PROCESSOR=1. Functions are compiled for
  * the device opened last: open it before any kernel or program is made, and no other after it */
 arcturus_engine_device *arcturus_engine_open_processor(void);
+/* a device backed by /dev/darwin-mali (MT6899 Mali-G720 MC8, PAN_ARCH=12, CSF v3.6) when built with MALI=1. */
+arcturus_engine_device *arcturus_engine_open_mali(void);
+bool arcturus_engine_on_mali(arcturus_engine_device *device);
+/* out[7]: { computeHits, gfxHits, fallbacks, errors, totalUs, cachedShaders, cachedSurfaces } */
+bool arcturus_engine_mali_stats(arcturus_engine_device *device, uint64_t out[7]);
 /* who draws, as the kernel's boot arguments BOOTARGS ask: 1 the processor whatever the GPU is (metal_cpu=1), 0 the GPU or
  * nobody (metal_cpu=0), -1 the GPU where this engine drives it and the processor everywhere else (nothing said) */
 int arcturus_engine_processor_choice(const char *bootargs);

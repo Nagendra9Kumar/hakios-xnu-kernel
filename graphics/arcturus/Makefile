@@ -47,9 +47,12 @@ HOSTOUT   = out/host-mesa$(if $(SAN),-$(SAN))
 endif
 # the SDK: DARWIN_SDK (as kernel/build.sh takes it), or as darwin lays it out: theos, or on macOS xnu-deps/theos-mac
 SDK       ?= $(abspath $(firstword $(wildcard $(DARWIN_SDK) $(THEOS)/sdks/iPhoneOS16.5.sdk $(DARWIN_TREE)/xnu-deps/theos-mac/sdks/iPhoneOS16.5.sdk $(HOME)/theos/sdks/iPhoneOS16.5.sdk)))
+MALI      ?=
+IOS_MIN_VER := $(if $(strip $(MALI)),16.5,16.0)
 ifeq ($(shell uname),Darwin)
 # (IOS_ARCH as on Linux: arm64e for iOS 26 and 27, whose processes load nothing else)
-IOS_CXX   ?= xcrun clang++ -arch $(IOS_ARCH) -isysroot $(SDK) -miphoneos-version-min=16.0
+IOS_CC    ?= xcrun clang -arch $(IOS_ARCH) -isysroot $(SDK) -miphoneos-version-min=$(IOS_MIN_VER)
+IOS_CXX   ?= xcrun clang++ -arch $(IOS_ARCH) -isysroot $(SDK) -miphoneos-version-min=$(IOS_MIN_VER)
 IOS_AR    ?= ar rcs
 # (render_test's darwin_bench_mark is a weak import a sampler may give: Apple's linker wants it named as left undefined,
 # where Linux's takes a weak symbol that is not there as it is)
@@ -58,12 +61,15 @@ else
 # On Linux the cross compiler is darwin's wrapper around clang and the cctools linker (xnu-deps/host/bin, laid out by
 # xnu-deps/setup.sh), and the archive must be in the form Apple's ld reads: with GNU ar's symbol table the probe failed
 # to link against every symbol of the library.
-IOS_CXX   ?= $(XNUDEPS)/host/bin/xnu-clang++ -arch $(IOS_ARCH) -isysroot $(SDK) -miphoneos-version-min=16.0
+IOS_CC    ?= $(XNUDEPS)/host/bin/xnu-clang -arch $(IOS_ARCH) -isysroot $(SDK) -miphoneos-version-min=$(IOS_MIN_VER)
+IOS_CXX   ?= $(XNUDEPS)/host/bin/xnu-clang++ -arch $(IOS_ARCH) -isysroot $(SDK) -miphoneos-version-min=$(IOS_MIN_VER)
 IOS_AR    ?= llvm-ar --format=darwin rcs
 endif
 
 CORE      = src/pm4.cpp src/gpu.cpp src/command.cpp src/compute.cpp src/texture.cpp src/render.cpp src/link.cpp src/compiler.cpp src/metallib.cpp src/c_api.cpp \
-	    src/compile_adreno.cpp src/cpu_compile.cpp src/cpu_exec.cpp src/cpu_texture.cpp src/cpu_device.cpp src/cpu_render.cpp
+	    src/compile_adreno.cpp src/compile_mali.cpp src/cpu_compile.cpp src/cpu_exec.cpp src/cpu_texture.cpp src/cpu_device.cpp src/cpu_render.cpp
+MALI_CXX  = $(if $(strip $(MALI)),src/mali_exec.cpp src/mali_transport.cpp)
+MALI_C    = $(if $(strip $(MALI)),src/mali_pan.c)
 INTERNAL  = src/compile.hpp src/render_shared.hpp
 HOST      = $(CORE) src/fake_gpu.cpp
 TESTS     = $(wildcard validation/*_test.cpp) validation/main.cpp
@@ -116,9 +122,15 @@ darwin: ios
 
 # with MESA=1 the compiler goes to the phone too, against the iOS build of Mesa's libraries (IOS_MESA_BUILD, tools/compiler.mk)
 IOS_CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -Werror
+IOS_CFLAGS   = -std=c11 -O2 -Wall -Wextra
 IOS_LIBS     =
+ifneq ($(strip $(MALI)),)
+IOS_CXXFLAGS += -DARCTURUS_ENGINE_NO_ADRENO -DARCTURUS_ENGINE_MALI -DPAN_ARCH=12 -I$(abspath $(CURDIR)/../../include)
+IOS_CFLAGS   += -DARCTURUS_ENGINE_NO_ADRENO -DARCTURUS_ENGINE_MALI -DPAN_ARCH=12
+endif
 ifneq ($(strip $(MESA)),)
 IOS_CXXFLAGS += -DARCTURUS_ENGINE_MESA $(ARCTURUS_ENGINE_IOS_MESA_CXXFLAGS)
+IOS_CFLAGS   += $(ARCTURUS_ENGINE_IOS_MESA_CXXFLAGS)
 IOS_LIBS     += $(ARCTURUS_ENGINE_IOS_MESA_LIBS)
 # the compiled-stage cache's key (src/compiler.cpp: kCacheBuild): what the compiler is made of -- its source, the
 # driver's headers and the Mesa archives linked in -- and not when it was built, so that a cache kept on the phone
@@ -127,17 +139,22 @@ IOS_LIBS     += $(ARCTURUS_ENGINE_IOS_MESA_LIBS)
 # command buffers', the device's and the library reader's, and an edit of a pass's bookkeeping in command.hpp emptied
 # the window server's cache as a compiler change would: 361 stages compiled again on the next boot)
 IOS_CACHE_HEADERS := $(filter-out %/command.hpp %/gpu.hpp %/pm4.hpp %/fake_gpu.hpp %/metallib.hpp,$(wildcard include/arcturus-engine/*.hpp))
-IOS_CACHE_BUILD := $(shell cat src/compiler.cpp src/compile.hpp src/compile_adreno.cpp src/cpu_compile.cpp $(IOS_CACHE_HEADERS) $(wildcard $(filter %.a,$(ARCTURUS_ENGINE_IOS_MESA_LIBS))) 2>/dev/null \
+IOS_CACHE_BUILD := $(shell cat src/compiler.cpp src/compile.hpp src/compile_adreno.cpp src/compile_mali.cpp src/cpu_compile.cpp $(IOS_CACHE_HEADERS) $(wildcard $(filter %.a,$(ARCTURUS_ENGINE_IOS_MESA_LIBS))) 2>/dev/null \
 	| (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)
 ifneq ($(strip $(IOS_CACHE_BUILD)),)
 IOS_CXXFLAGS += -DARCTURUS_ENGINE_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'
 endif
 endif
 
-out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(INTERNAL) $(wildcard include/arcturus-engine/*.hpp)
+out/ios/libarcturus-engine.a: $(CORE) $(MALI_CXX) $(MALI_C) src/fake_gpu.cpp src/iokit_transport.cpp $(INTERNAL) $(wildcard include/arcturus-engine/*.hpp)
 	@mkdir -p out/ios/obj
-	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
+	rm -f out/ios/obj/*.o
+	cd out/ios/obj && for f in $(CORE) $(MALI_CXX) src/fake_gpu.cpp src/iokit_transport.cpp; do \
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
+ifneq ($(strip $(MALI_C)),)
+	cd out/ios/obj && for f in $(MALI_C); do \
+		$(IOS_CC) $(IOS_CFLAGS) -I../../../include -c ../../../$$f || exit 1; done
+endif
 	rm -f $@ && $(IOS_AR) $@ out/ios/obj/*.o
 
 # (and the front end's archive, as the host tests: a probe linked before the front end changed tests the old one)

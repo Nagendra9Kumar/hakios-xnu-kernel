@@ -1280,3 +1280,75 @@ MiniIOSurface::refreshSnapshot(void)
 	IOLockUnlock(snapshotLock);
 	return changed;
 }
+
+/* C bridge for MT6899 Mali-G720 zero-copy IOSurface import (drivers/board/mali_mt6899.h). */
+extern "C" void *
+MiniIOSurfaceMaliAcquire(uint32_t sid, uint64_t *out_kva, uint64_t *out_size,
+    uint32_t *out_w, uint32_t *out_h, uint32_t *out_bpr, uint32_t *out_fmt,
+    bool *out_ro)
+{
+	MiniIOSurface *s = MiniIOSurfaceCopy(sid);
+
+	if (s == NULL) {
+		return NULL;
+	}
+	if (out_kva) {
+		*out_kva = (uint64_t)(uintptr_t)s->pixels();
+	}
+	if (out_size) {
+		*out_size = (uint64_t)s->info.allocSize;
+	}
+	if (out_w) {
+		*out_w = s->info.width;
+	}
+	if (out_h) {
+		*out_h = s->info.height;
+	}
+	if (out_bpr) {
+		*out_bpr = s->info.bytesPerRow;
+	}
+	if (out_fmt) {
+		*out_fmt = s->info.pixelFormat;
+	}
+	if (out_ro) {
+		*out_ro = s->clientReadOnly;
+	}
+	return s;
+}
+
+extern "C" uint64_t
+MiniIOSurfaceMaliPhys(void *raw, uint64_t offset, uint64_t *out_len)
+{
+	MiniIOSurface *s = (MiniIOSurface *)raw;
+	IOMemoryDescriptor *md;
+	uint64_t base_off;
+	IOByteCount seg_len = 0;
+	addr64_t pa;
+
+	if (s == NULL) {
+		return 0;
+	}
+	if (s->client != NULL) {
+		md = s->client;
+		base_off = (uint64_t)s->info.offset;
+	} else {
+		md = s->memory;
+		base_off = (uint64_t)PAGE_SIZE + (uint64_t)s->info.offset;
+	}
+	if (md == NULL || offset >= (uint64_t)s->info.allocSize) {
+		return 0;
+	}
+	pa = md->getPhysicalSegment(base_off + offset, &seg_len, kIOMemoryMapperNone);
+	if (out_len) {
+		*out_len = (uint64_t)seg_len;
+	}
+	return (uint64_t)pa;
+}
+
+extern "C" void
+MiniIOSurfaceMaliRelease(void *raw)
+{
+	if (raw != NULL) {
+		MiniIOSurfaceDrop((MiniIOSurface *)raw);
+	}
+}

@@ -20,7 +20,10 @@ namespace arcturus::engine {
 enum class Executor : uint32_t {
     kAdreno = 0,      // ir3 machine code and PM4 packets, for CHIP
     kProcessor = 1,   // the processor's own programs (cpu.hpp); CHIP is 0
+    kMali = 2,        // Valhall/5th-Gen machine code and CSF v3.6 streams (MT6899 Mali-G720 MC8)
 };
+constexpr uint32_t kMaliG720Id = 0xc8700010u;
+constexpr uint32_t kMaliG720Variant = 4u;
 struct Target {
     Executor executor;
     uint32_t chip;
@@ -31,5 +34,6 @@ Target target();
 void setTarget(const Target& t);
 // an Adreno whose registers and tables (a6xx.hpp) are those this engine writes: the a6xx_gen4 single-cluster parts
 bool adrenoServed(uint32_t chip);
+bool maliServed(uint32_t chip);
 
 }  // namespace arcturus::engine

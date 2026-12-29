@@ -18,6 +18,13 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/fcntl.h>
+#include <sys/namei.h>
+#include <sys/proc.h>
+#include <sys/proc_internal.h>
+#include <sys/signalvar.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
 
 #include "board.h"
 #include "kernel.h"
@@ -198,6 +205,7 @@ extern bool     loader_log_wrapped;
 extern void psci_system_reset(void);
 static char g_mali_log[4096];
 static uint32_t g_mali_log_len;
+static bool mali_usb_exec(const char *line);
 
 struct mtu3_state {
 	vm_offset_t mac;
@@ -224,7 +232,10 @@ struct mtu3_state {
 	uint32_t    setup_cnt;
 	uint32_t    tx_bytes;
 	uint32_t    rx_bytes;
+	uint32_t    rx_rdy_hits;
+	uint32_t    last_rx_csr0;
 	uint32_t    last_rx_csr3;
+	uint32_t    last_rx_cnt;
 	char        cmd_buf[128];
 	uint32_t    cmd_len;
 	char        out_ring[16384];
@@ -757,6 +768,283 @@ mtu3_cmd_mali(bool power_on)
 	}
 }
 
+static uint8_t  g_mali_ul_buf[65536];
+static char     g_mali_ul_last_slot;
+static uint32_t g_mali_ul_last_size;
+static uint32_t g_mali_ul_last_fnv;
+char            g_mali_hot_slot;
+
+static bool
+mtu3_parse_dec(const char *s, uint64_t *out)
+{
+	uint64_t v = 0;
+	bool any = false;
+
+	while (*s == ' ' || *s == '\t') {
+		s++;
+	}
+	while (*s >= '0' && *s <= '9') {
+		v = v * 10ULL + (uint64_t)(*s - '0');
+		any = true;
+		s++;
+	}
+	if (!any) {
+		return false;
+	}
+	*out = v;
+	return true;
+}
+
+static void
+mtu3_flush_tx_sync(struct mtu3_state *u)
+{
+	for (uint32_t w = 0; w < 2000 && u->out_head != u->out_tail; w++) {
+		uint32_t txcsr = mtu3_rd(u->mac, U3D_TXCSR0(1));
+
+		if (!(txcsr & TX_TXPKTRDY)) {
+			uint8_t pkt[512];
+			uint32_t n = 0;
+			uint32_t maxp = (u->bulk_maxp > 0 && u->bulk_maxp <= 512u) ? u->bulk_maxp : 512u;
+
+			while (u->out_head != u->out_tail && n < maxp) {
+				pkt[n++] = (uint8_t)u->out_ring[u->out_tail];
+				u->out_tail = (u->out_tail + 1u) % (uint32_t)sizeof(u->out_ring);
+			}
+			if (n > 0) {
+				mtu3_fifo_wr(u->mac, 1, pkt, n);
+				mtu3_wr(u->mac, U3D_TXCSR0(1), (txcsr & TX_W1C_BITS) | TX_TXPKTRDY);
+				u->tx_bytes += n;
+			}
+		} else {
+			delay_for_interval(50, NSEC_PER_USEC);
+		}
+	}
+}
+
+static int
+mtu3_ensure_dir(const char *fullpath, const char *parent, const char *name, vfs_context_t ctx)
+{
+	vnode_t vp = NULLVP, dvp = NULLVP;
+	struct componentname cn;
+	struct vnode_attr va;
+	int err;
+
+	if (vnode_lookup(fullpath, 0, &vp, ctx) == 0) {
+		vnode_put(vp);
+		return 0;
+	}
+	err = vnode_lookup(parent, 0, &dvp, ctx);
+	if (err != 0) {
+		return err;
+	}
+	memset(&cn, 0, sizeof(cn));
+	cn.cn_nameiop = CREATE;
+	cn.cn_flags = ISLASTCN;
+	cn.cn_context = ctx;
+	cn.cn_pnbuf = CAST_DOWN(char *, name);
+	cn.cn_pnlen = (int)strlen(name) + 1;
+	cn.cn_nameptr = CAST_DOWN(char *, name);
+	cn.cn_namelen = (int)strlen(name);
+	cn.cn_hash = 0;
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_type, VDIR);
+	VATTR_SET(&va, va_mode, 0755);
+	err = VNOP_MKDIR(dvp, &vp, &cn, &va, ctx);
+	if (err == 0 && vp != NULLVP) {
+		vnode_put(vp);
+	}
+	vnode_put(dvp);
+	return (err == EEXIST) ? 0 : err;
+}
+
+static char
+mtu3_read_active_slot_disk(vfs_context_t ctx)
+{
+	vnode_t vp = NULLVP;
+	char ch = '0';
+	int left = 0;
+
+	if (vnode_open("/private/var/mali/active", FREAD, 0, 0, &vp, ctx) != 0) {
+		return '0';
+	}
+	(void)vn_rdwr(UIO_READ, vp, &ch, 1, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &left, vfs_context_proc(ctx));
+	(void)vnode_close(vp, FREAD, ctx);
+	return (ch == 'a' || ch == 'b') ? ch : '0';
+}
+
+static int
+mtu3_write_small_file(const char *path, const void *buf, size_t len, int mode, vfs_context_t ctx)
+{
+	vnode_t vp = NULLVP;
+	int err, left = 0;
+
+	err = vnode_open(path, FWRITE | O_CREAT | O_TRUNC, mode, 0, &vp, ctx);
+	if (err != 0) {
+		return err;
+	}
+	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)buf, (int)len, 0, UIO_SYSSPACE, 0,
+	    vfs_context_ucred(ctx), &left, vfs_context_proc(ctx));
+	(void)vnode_close(vp, FWRITE, ctx);
+	return (err == 0 && left == 0) ? 0 : (err ? err : EIO);
+}
+
+static int
+mtu3_restart_backboardd_cb(proc_t p, void *arg)
+{
+	uint32_t *cnt = (uint32_t *)arg;
+	char pname[32];
+
+	proc_name(proc_pid(p), pname, sizeof(pname));
+	if (strcmp(pname, "backboardd") == 0) {
+		psignal(p, SIGKILL);
+		(*cnt)++;
+	}
+	return PROC_RETURNED;
+}
+
+static void
+mtu3_cmd_mali_upload(struct mtu3_state *u, const char *arg)
+{
+	vfs_context_t ctx = vfs_context_kernel();
+	uint64_t want = 0, got = 0, file_off = 0;
+	uint32_t buf_pos = 0, fnv = 2166136261u, idle_us = 0;
+	char cur, slot;
+	char path[64];
+	vnode_t vp = NULLVP;
+	int err;
+
+	if (!mtu3_parse_dec(arg, &want) || want == 0 || want > (32ULL * 1024ULL * 1024ULL)) {
+		mtu3_out_str("UPLOAD_ERR usage: mali_upload <1..33554432>\r\n");
+		return;
+	}
+	err = mtu3_ensure_dir("/private/var/mali", "/private/var", "mali", ctx);
+	if (err != 0) {
+		mtu3_out_printf("UPLOAD_ERR mkdir /private/var/mali failed (%d)\r\n", err);
+		return;
+	}
+	cur = mtu3_read_active_slot_disk(ctx);
+	slot = (cur == 'a') ? 'b' : 'a';
+	snprintf(path, sizeof(path), "/private/var/mali/%c.bin", slot);
+	err = vnode_open(path, FWRITE | O_CREAT | O_TRUNC, 0755, 0, &vp, ctx);
+	if (err != 0) {
+		mtu3_out_printf("UPLOAD_ERR open %s failed (%d)\r\n", path, err);
+		return;
+	}
+	mtu3_out_printf("READY %c %llu\r\n", slot, (unsigned long long)want);
+	mtu3_flush_tx_sync(u);
+
+	while (got < want) {
+		uint32_t rxcsr = mtu3_rd(u->mac, U3D_RXCSR0(1));
+
+		if ((rxcsr & RX_RXPKTRDY) || !(rxcsr & (1u << 17))) {
+			uint32_t rxcsr3 = mtu3_rd(u->mac, U3D_RXCSR3(1));
+			uint32_t cnt = rxcsr3 & 0xfffu;
+
+			if (cnt == 0) {
+				cnt = (rxcsr3 >> 16) & 0xfffu;
+			}
+			if (cnt > 0 && cnt <= 512u) {
+				uint8_t pkt[512];
+				uint32_t take = cnt;
+
+				if ((uint64_t)take > want - got) {
+					take = (uint32_t)(want - got);
+				}
+				mtu3_fifo_rd(u->mac, 1, pkt, cnt);
+				u->rx_bytes += cnt;
+				for (uint32_t i = 0; i < take; i++) {
+					fnv ^= pkt[i];
+					fnv *= 16777619u;
+				}
+				if (buf_pos + take > sizeof(g_mali_ul_buf)) {
+					int left = 0;
+
+					err = vn_rdwr(UIO_WRITE, vp, (caddr_t)g_mali_ul_buf, (int)buf_pos,
+					    (off_t)file_off, UIO_SYSSPACE, 0, vfs_context_ucred(ctx),
+					    &left, vfs_context_proc(ctx));
+					if (err != 0 || left != 0) {
+						(void)vnode_close(vp, FWRITE, ctx);
+						mtu3_wr(u->mac, U3D_RXCSR0(1), (rxcsr & RX_W1C_BITS) | RX_RXPKTRDY);
+						mtu3_out_printf("UPLOAD_ERR write failed (%d left=%d)\r\n", err, left);
+						return;
+					}
+					file_off += buf_pos;
+					buf_pos = 0;
+				}
+				memcpy(g_mali_ul_buf + buf_pos, pkt, take);
+				buf_pos += take;
+				got += take;
+				idle_us = 0;
+			}
+			mtu3_wr(u->mac, U3D_RXCSR0(1), (rxcsr & RX_W1C_BITS) | RX_RXPKTRDY);
+		} else {
+			delay_for_interval(10, NSEC_PER_USEC);
+			idle_us += 10u;
+			if (idle_us > 15000000u) {
+				(void)vnode_close(vp, FWRITE, ctx);
+				mtu3_out_printf("UPLOAD_ERR timeout %llu/%llu\r\n",
+				    (unsigned long long)got, (unsigned long long)want);
+				return;
+			}
+		}
+	}
+	if (buf_pos > 0) {
+		int left = 0;
+
+		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)g_mali_ul_buf, (int)buf_pos,
+		    (off_t)file_off, UIO_SYSSPACE, 0, vfs_context_ucred(ctx),
+		    &left, vfs_context_proc(ctx));
+		if (err != 0 || left != 0) {
+			(void)vnode_close(vp, FWRITE, ctx);
+			mtu3_out_printf("UPLOAD_ERR final write failed (%d left=%d)\r\n", err, left);
+			return;
+		}
+	}
+	(void)vnode_close(vp, FWRITE, ctx);
+	g_mali_ul_last_slot = slot;
+	g_mali_ul_last_size = (uint32_t)got;
+	g_mali_ul_last_fnv = fnv;
+	mtu3_out_printf("UPLOAD_OK %c %llu %08x\r\n", slot, (unsigned long long)got, fnv);
+}
+
+static void
+mtu3_cmd_mali_reload(struct mtu3_state *u)
+{
+	vfs_context_t ctx = vfs_context_kernel();
+	char slot = g_mali_ul_last_slot;
+	uint32_t killed = 0;
+	int err;
+
+	(void)u;
+	if (slot != 'a' && slot != 'b') {
+		mtu3_out_str("RELOAD_ERR nothing uploaded yet\r\n");
+		return;
+	}
+	err = mtu3_write_small_file("/private/var/mali/active", &slot, 1, 0644, ctx);
+	if (err != 0) {
+		mtu3_out_printf("RELOAD_ERR write active failed (%d)\r\n", err);
+		return;
+	}
+	g_mali_hot_slot = slot;
+	proc_iterate(PROC_ALLPROCLIST, mtu3_restart_backboardd_cb, &killed, NULL, NULL);
+	mtu3_out_printf("RELOAD_OK slot=%c killed=%u\r\n", slot, killed);
+}
+
+static void
+mtu3_cmd_mali_clear(struct mtu3_state *u)
+{
+	vfs_context_t ctx = vfs_context_kernel();
+	char zero = '0';
+	uint32_t killed = 0;
+
+	(void)u;
+	(void)mtu3_ensure_dir("/private/var/mali", "/private/var", "mali", ctx);
+	(void)mtu3_write_small_file("/private/var/mali/active", &zero, 1, 0644, ctx);
+	g_mali_hot_slot = '0';
+	proc_iterate(PROC_ALLPROCLIST, mtu3_restart_backboardd_cb, &killed, NULL, NULL);
+	mtu3_out_printf("CLEAR_OK slot=0 killed=%u\r\n", killed);
+}
+
 static void
 mtu3_exec_cmd(struct mtu3_state *u, char *line)
 {
@@ -769,14 +1057,17 @@ mtu3_exec_cmd(struct mtu3_state *u, char *line)
 	}
 	if (strcmp(line, "help") == 0) {
 		mtu3_out_str("cmds: help | log | stat | mali | mali on | peek <hex> | poke <hex> <val> | reboot\r\n");
+		mtu3_out_str("mali: md | mglb | mcsg | mcs | mcmd | mdesc | mcode | mpwr | mdb | msu | mrerun | mtri | mtri_dump | mtri_desc\r\n");
+		mtu3_out_str("hot : mali_upload <bytes> | mali_reload | mali_clear | mali_slot\r\n");
 	} else if (strcmp(line, "log") == 0) {
 		mtu3_dump_loader_log(u, true);
 	} else if (strcmp(line, "stat") == 0) {
-		mtu3_out_printf("spd=%u cfg=%u dtr=%u rst=%u setup=%u tx=%u rx=%u rxcsr3=%#x loglen=%u\r\n",
+		mtu3_out_printf("spd=%u cfg=%u dtr=%u rst=%u setup=%u tx=%u rx=%u hits=%u csr0=%#x csr3=%#x cnt=%u loglen=%u\r\n",
 		    SSUSB_DEV_SPEED(mtu3_rd(u->mac, U3D_DEVICE_CONF)),
 		    (unsigned)u->configured, (unsigned)u->dtr,
 		    u->reset_cnt, u->setup_cnt, u->tx_bytes, u->rx_bytes,
-		    u->last_rx_csr3, loader_log_len);
+		    u->rx_rdy_hits, u->last_rx_csr0, u->last_rx_csr3, u->last_rx_cnt,
+		    loader_log_len);
 	} else if (strcmp(line, "mali") == 0) {
 		mtu3_cmd_mali(false);
 	} else if (strcmp(line, "mali on") == 0) {
@@ -818,6 +1109,19 @@ mtu3_exec_cmd(struct mtu3_state *u, char *line)
 		mtu3_out_str("rebooting...\r\n");
 		delay_for_interval(100, NSEC_PER_MSEC);
 		psci_system_reset();
+	} else if (strncmp(line, "mali_upload ", 12) == 0) {
+		mtu3_cmd_mali_upload(u, line + 12);
+	} else if (strcmp(line, "mali_reload") == 0) {
+		mtu3_cmd_mali_reload(u);
+	} else if (strcmp(line, "mali_clear") == 0) {
+		mtu3_cmd_mali_clear(u);
+	} else if (strcmp(line, "mali_slot") == 0) {
+		char cur = g_mali_hot_slot ? g_mali_hot_slot : mtu3_read_active_slot_disk(vfs_context_kernel());
+		mtu3_out_printf("active=%c last=%c size=%u fnv=%08x\r\n",
+		    cur, g_mali_ul_last_slot ? g_mali_ul_last_slot : '-',
+		    g_mali_ul_last_size, g_mali_ul_last_fnv);
+	} else if (mali_usb_exec(line)) {
+		/* handled by mali_mt6899.h */
 	} else {
 		mtu3_out_printf("unknown: %s (try help)\r\n", line);
 	}
@@ -907,11 +1211,19 @@ mtu3_poll_once(struct mtu3_state *u)
 
 	/* EP1 OUT: commands from host */
 	uint32_t rxcsr = mtu3_rd(u->mac, U3D_RXCSR0(1));
-	if (rxcsr & RX_RXPKTRDY) {
+	if (rxcsr != u->last_rx_csr0) {
+		u->last_rx_csr0 = rxcsr;
+	}
+	if ((rxcsr & RX_RXPKTRDY) || !(rxcsr & (1u << 17))) {
 		uint32_t rxcsr3 = mtu3_rd(u->mac, U3D_RXCSR3(1));
 		uint32_t cnt = rxcsr3 & 0xfffu;
 
+		if (cnt == 0) {
+			cnt = (rxcsr3 >> 16) & 0xfffu;
+		}
+		u->rx_rdy_hits++;
 		u->last_rx_csr3 = rxcsr3;
+		u->last_rx_cnt = cnt;
 		if (cnt > 0 && cnt <= u->bulk_maxp) {
 			uint8_t buf[512];
 
@@ -961,9 +1273,10 @@ mtu3_poll_once(struct mtu3_state *u)
 			u->ring_seen_wrap = false;
 		}
 		mtu3_out_str("\r\n=== klee HakiOS USB console live ===\r\n");
-		mtu3_out_printf("usb: ep1_out csr0=%#x csr1=%#x csr2=%#x csr3=%#x rx=%u tx=%u rst=%u setup=%u\r\n",
+		mtu3_out_printf("usb: ep1_out csr0=%#x csr1=%#x csr2=%#x csr3=%#x hits=%u last0=%#x last3=%#x cnt=%u rx=%u tx=%u rst=%u setup=%u\r\n",
 		    mtu3_rd(u->mac, U3D_RXCSR0(1)), mtu3_rd(u->mac, U3D_RXCSR1(1)),
 		    mtu3_rd(u->mac, U3D_RXCSR2(1)), mtu3_rd(u->mac, U3D_RXCSR3(1)),
+		    u->rx_rdy_hits, u->last_rx_csr0, u->last_rx_csr3, u->last_rx_cnt,
 		    u->rx_bytes, u->tx_bytes, u->reset_cnt, u->setup_cnt);
 		if (g_mali_log_len > 0) {
 			mtu3_out_str("--- MALI LOG ---\r\n");

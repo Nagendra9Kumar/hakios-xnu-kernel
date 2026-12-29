@@ -118,6 +118,10 @@ public:
     // now, in nanoseconds of the clock the driver's deadlines are in (mach_continuous_time on the phone)
     virtual int64_t nowNs() = 0;
 
+    // A device backed by /dev/darwin-mali (MT6899 Mali-G720 MC8, src/mali_transport.cpp).
+    // May also report isProcessor() == true while complex shaders fall back to cpu_render.cpp.
+    virtual bool isMali() const { return false; }
+
     // A device with no GPU behind it, this one's processor (cpu_device.cpp): work reaches it as a function to run, never
     // as packets. runJob() gives JOB a fence kWaitFence takes; jobs run one after another in the order given. USES: the
     // handles of the memory it reads (false) or writes (true).
