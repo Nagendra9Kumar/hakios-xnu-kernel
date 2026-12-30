@@ -1108,6 +1108,12 @@ mtu3_poll_once(struct mtu3_state *u)
 	if (!u->configured) {
 		return;
 	}
+	if (u->usbmux_mode && !klee_usbmux_iokit_published()) {
+		static uint32_t iokit_retry;
+		if ((++iokit_retry % 100u) == 0u) {
+			klee_usbmux_iokit(1);
+		}
+	}
 
 	/* EP1 OUT: usbmux packets or interactive CDC-ACM commands */
 	uint32_t rxcsr = mtu3_rd(u->mac, U3D_RXCSR0(1));

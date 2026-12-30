@@ -28,6 +28,64 @@
 #include "mtu3_usb.h"
 #include "mali_mt6899.h"
 
+/* MT6899 (klee) offline driver headers — all disabled by default (boot-args = 0) */
+#define MT6899_CONNSYS_IMPLEMENTATION
+#define MT6899_WIFI_SOC7_IMPLEMENTATION
+#define MT6899_GNSS_IMPLEMENTATION
+#include "mt6899_wireless_addrs.h"
+#include "mt6899_connsys_probe.h"
+#include "mt6899_connsys.h"
+#include "mt6899_wifi_soc7.h"
+#include "mt6899_bt.h"
+#include "mt6899_gnss.h"
+#include "mt6899_mt6375_battery.h"
+#include "mt6899_backlight.h"
+#include "mt6899_audio.h"
+#include "mt6899_thermal.h"
+#include "mt6899_haptic.h"
+#include "mt6899_scp_sensors.h"
+#include "mt6899_vcp_vdec.h"
+
+static void
+darwin_mt6899_gnss_quiesce(void)
+{
+	/* Read-only probe in boot31 leaves GNSS hardware untouched; active rollback runs on init error. */
+}
+
+static void
+darwin_mt6899_audio_quiesce(void)
+{
+	mt6899_audio_quiesce();
+}
+
+static void
+darwin_mt6899_drivers_init(void)
+{
+	if (darwin_board() == NULL || darwin_board()->soc == NULL ||
+	    strcmp(darwin_board()->soc, "mt6899") != 0) {
+		return;
+	}
+
+	/* Independent low-risk / read-only platform probes (all boot-args default 0) */
+	(void)darwin_mt6899_thermal_probe(NULL, NULL);    /* klee_thermal=0|1 */
+	(void)darwin_mt6899_mt6375_battery_probe();       /* klee_batt=0|1 */
+	(void)darwin_mt6899_backlight_probe();            /* klee_bl=0|1|2 */
+
+	/* CONNSYS foundation followed by dependent wireless subsystems */
+	darwin_mt6899_connsys_probe();                    /* connsys_probe=0|1|2 (RO) */
+	(void)klee_connsys_init(NULL);                    /* klee_connsys=0..3 */
+	(void)klee_wifi_soc7_init(NULL);                  /* klee_wifi=0..3 (gated on connsys) */
+	(void)klee_bt_init();                             /* klee_bt=0..4 */
+	(void)klee_gnss_init(NULL);                       /* klee_gnss=0..2 (gated on connsys) */
+
+	/* Audio, haptics, SCP/sensors, and VCP/VDEC */
+	(void)mt6899_audio_init();                        /* klee_audio=0|1|2 */
+	(void)darwin_mt6899_haptic_init();                /* klee_haptic=0|1|2 */
+	(void)darwin_mt6899_scp_probe();                  /* klee_scp=0|1|2 (RO) */
+	darwin_mt6899_sensors_init();                     /* klee_sensors=0|1 */
+	(void)mt6899_vcp_init();                          /* klee_vcp=0|1 (RO) */
+}
+
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
 touch_controller_init(void)
@@ -352,6 +410,7 @@ darwin_drivers_init(void)
 
 	/* sound, and the parts that are looked at or switched by hand */
 	darwin_audio_init(); /* /dev/darwin-audio: what Darwin plays, to a sink */
+	darwin_mt6899_drivers_init(); /* MT6899 (klee) drivers, all disabled by default */
 	if (CONFIG_VIRTIO_SOUND) {
 		darwin_virtio_sound_init(); /* boot-arg virtio_sound=1: QEMU's sound device */
 	}
@@ -428,6 +487,18 @@ static const struct {
     PUT_AWAY(scmi_perf),  /* ... and, where the firmware sets them (SCMI), at the levels they were found at */
     PUT_AWAY(camera),     /* the camera powered down, if it was powered up */
     PUT_AWAY(mic),        /* (what the microphones' path did, said again: it happens in the log's middle) */
+    PUT_AWAY(mt6899_gnss),
+    PUT_AWAY(mt6899_bt),
+    PUT_AWAY(mt6899_wifi),
+    PUT_AWAY(mt6899_connsys),
+    PUT_AWAY(mt6899_vcp),
+    PUT_AWAY(mt6899_sensors),
+    PUT_AWAY(mt6899_scp),
+    PUT_AWAY(mt6899_haptic),
+    PUT_AWAY(mt6899_audio),
+    PUT_AWAY(mt6899_backlight),
+    PUT_AWAY(mt6899_battery),
+    PUT_AWAY(mt6899_thermal),
     PUT_AWAY(virtio_net), /* (the emulator's devices reset: they write no more into memory about to be reused) */
     PUT_AWAY(virtio_input),
     PUT_AWAY(virtio_sound),
