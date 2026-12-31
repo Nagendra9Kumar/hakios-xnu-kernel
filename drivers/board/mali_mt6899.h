@@ -1178,6 +1178,40 @@ ml_tiler_oom(void)
 	busy = 0;
 }
 
+/*
+ * Tell the firmware there is new work in queue q of the group in slot s: the queue's insert point has
+ * moved, so toggle the group's and the global doorbell bits and ring both. Shared by the client submit
+ * path and ml_selftest(), so the self-test drives exactly the doorbell sequence clients use.
+ */
+static void
+ml_group_kick(unsigned s, unsigned q)
+{
+	volatile uint32_t *gin, *gout;
+	uint32_t *gc;
+	bool was_idle;
+
+	/* Required on MT6899 Mali-G720 for cross-group CALL/SYNC_ADD64 L2 visibility (boot36 proved g1 lags without it). */
+	ml_flush_gpu();
+	ml_group_blocks(s, &gin, &gout, &gc);
+	ml_from_gpu(gout, 64);
+	was_idle = ml_slot_idle[s] || (((gin[M_CSG_REQ / 4u] ^ gout[M_CSG_ACK / 4u]) & M_CSG_REQ_IDLE) != 0);
+	ml_slot_idle[s] = false;
+	gin[M_CSG_REQ / 4u] = (gin[M_CSG_REQ / 4u] & ~M_CSG_REQ_IDLE) | (gout[M_CSG_ACK / 4u] & M_CSG_REQ_IDLE);
+	if (was_idle) {
+		gin[M_CSG_REQ / 4u] = (gin[M_CSG_REQ / 4u] & ~M_CSG_REQ_EP_CFG) |
+		    ((gout[M_CSG_ACK / 4u] ^ M_CSG_REQ_EP_CFG) & M_CSG_REQ_EP_CFG);
+	}
+	gin[M_CSG_IRQ_ACK / 4u] = gout[M_CSG_IRQ_REQ / 4u];
+	gin[M_CSG_DB_REQ / 4u] = (gin[M_CSG_DB_REQ / 4u] & ~(1u << q)) | ((gout[M_CSG_DB_ACK / 4u] ^ (1u << q)) & (1u << q));
+	ml_to_gpu(gin, 64);
+	ml_from_gpu(ml_glb_out, 64);
+	ml_glb_in[M_GLB_DB_REQ / 4u] = (ml_glb_in[M_GLB_DB_REQ / 4u] & ~(1u << s)) |
+	    ((ml_glb_out[M_GLB_DB_ACK / 4u] ^ (1u << s)) & (1u << s));
+	ml_to_gpu(ml_glb_in, 64);
+	ml_ring_db(0);
+	ml_ring_db(1u + s);
+}
+
 uint64_t mt6899_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t size)
 {
 	if (g < 0 || g >= (int)M_MAX_GROUPS || !ml_groups[g].used || q >= ml_groups[g].queues || (size & 7u) || size == 0) {
@@ -1225,32 +1259,136 @@ uint64_t mt6899_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t siz
 	mq->insert += len;
 	*(volatile uint64_t *)mq->user_in = mq->insert;
 	ml_to_gpu(mq->user_in, 16);
-	/* Required on MT6899 Mali-G720 for cross-group CALL/SYNC_ADD64 L2 visibility (boot36 proved g1 lags without it). */
-	ml_flush_gpu();
-	volatile uint32_t *gin, *gout;
-	uint32_t *gc;
-	ml_group_blocks(s, &gin, &gout, &gc);
-	ml_from_gpu(gout, 64);
-	bool was_idle = ml_slot_idle[s] || (((gin[M_CSG_REQ / 4u] ^ gout[M_CSG_ACK / 4u]) & M_CSG_REQ_IDLE) != 0);
-	ml_slot_idle[s] = false;
-	gin[M_CSG_REQ / 4u] = (gin[M_CSG_REQ / 4u] & ~M_CSG_REQ_IDLE) | (gout[M_CSG_ACK / 4u] & M_CSG_REQ_IDLE);
-	if (was_idle) {
-		gin[M_CSG_REQ / 4u] = (gin[M_CSG_REQ / 4u] & ~M_CSG_REQ_EP_CFG) |
-		    ((gout[M_CSG_ACK / 4u] ^ M_CSG_REQ_EP_CFG) & M_CSG_REQ_EP_CFG);
-	}
-	gin[M_CSG_IRQ_ACK / 4u] = gout[M_CSG_IRQ_REQ / 4u];
-	gin[M_CSG_DB_REQ / 4u] = (gin[M_CSG_DB_REQ / 4u] & ~(1u << q)) | ((gout[M_CSG_DB_ACK / 4u] ^ (1u << q)) & (1u << q));
-	ml_to_gpu(gin, 64);
-	ml_from_gpu(ml_glb_out, 64);
-	ml_glb_in[M_GLB_DB_REQ / 4u] = (ml_glb_in[M_GLB_DB_REQ / 4u] & ~(1u << s)) |
-	    ((ml_glb_out[M_GLB_DB_ACK / 4u] ^ (1u << s)) & (1u << s));
-	ml_to_gpu(ml_glb_in, 64);
-	ml_ring_db(0);
-	ml_ring_db(1u + s);
+	ml_group_kick(s, (unsigned)q);
 	ml_say("mali: t=%llums submit g%u q%u seq=%llu stream=%#llx size=%u\n",
 	    (unsigned long long)ml_now_ms(), g, q, (unsigned long long)mq->submitted,
 	    (unsigned long long)stream, size);
 	return mq->submitted;
+}
+
+/*
+ * Kernel self-test of the whole job path, with no client involved (boot-arg mali_selftest=1, run once
+ * at the end of bring-up, before any client starts). It builds a fresh VM and heap of its own -- the
+ * same page tables, address-space slot, heap context and group a Metal client gets -- puts one page
+ * in it, starts a group with one queue, and submits the smallest job there is: CSF v3.6 control-stream
+ * instructions (MOVE48 opcode 1, SYNC_ADD64 opcode 51, END opcode 0) that add a known constant into
+ * the page and 1 into the queue's sequence number, both through the VM's page tables. The page word
+ * and the sequence number are read back after an L2 flush; the test passes only if both moved as
+ * asked. Steps 1..6 are reported, after the Redwood port's first jobs:
+ *   1 VM made, 2 heap made and page mapped in the VM, 3 group started in a slot (firmware CSG ack),
+ *   4 job submitted, 5 GPU wrote the word through the VM's page tables, 6 seqno advanced and cleaned up.
+ * Nothing is kept: the group, heap and VM are freed again, so the client path sees the GPU as at boot.
+ */
+#define ML_SELFTEST_VALUE       0x5e1f7e57u
+#define ML_SELFTEST_START       0x11111111u
+
+static bool
+ml_selftest(void)
+{
+	uint32_t sizes[1] = { 0x1000 };
+	struct ml_queue *mq = NULL;
+	uint64_t va = 0, want = (uint64_t)ML_SELFTEST_START + (uint64_t)ML_SELFTEST_VALUE;
+	uint64_t cmd[8], at, len, ctx_va = 0, first_va = 0;
+	vm_offset_t mem = 0;
+	unsigned n = 0, as;
+	bool wrote = false, seq = false, ok = false;
+	int vm, g = -1, h = -1;
+
+	ml_say("mali: selftest: start (mali_selftest=1)\n");
+	vm = mt6899_mali_vm_new();
+	if (vm <= 0) {
+		ml_say("mali: selftest 1/6 FAIL: no VM (%d)\n", vm);
+		return false;
+	}
+	ml_say("mali: selftest 1/6 VM %d made\n", vm);
+
+	h = mt6899_mali_heap_new(vm, 128u << 10, 1, 8, 16, &ctx_va, &first_va);
+	mem = ml_vm_kregion((unsigned)vm, M_GPU_PAGE, &va, false);
+	if (h < 0 || mem == 0) {
+		ml_say("mali: selftest 2/6 FAIL: heap %d page %#lx\n", h, (unsigned long)mem);
+		goto out;
+	}
+	*(volatile uint32_t *)mem = ML_SELFTEST_START;
+	ml_to_gpu((void *)mem, M_GPU_PAGE);
+	ml_say("mali: selftest 2/6 heap %d ctx=%#llx, page mapped in the VM's page tables at %#llx\n",
+	    h, (unsigned long long)ctx_va, (unsigned long long)va);
+
+	g = mt6899_mali_group_new(vm, 1, sizes, 0);
+	if (g < 0 || !ml_group_bind((unsigned)g)) {
+		ml_say("mali: selftest 3/6 FAIL: group %d did not start\n", g);
+		goto out;
+	}
+	ml_say("mali: selftest 3/6 group %d started in slot %d as=%u\n", g, ml_groups[g].slot, ml_vms[vm].as);
+
+	/* The smallest job: page += value, seqno += 1, then END. Placed at the queue's insert point, past
+	 * the REQ_RESOURCE and HEAP_SET that slot start already wrote. */
+	mq = &ml_groups[g].q[0];
+	cmd[n++] = 1ULL << 56 | 92ULL << 48 | (va & 0xffffffffffffULL);      /* MOVE48 r92 <- page VA */
+	cmd[n++] = 1ULL << 56 | 94ULL << 48 | (uint64_t)ML_SELFTEST_VALUE;   /* MOVE48 r94 <- value */
+	cmd[n++] = 51ULL << 56 | 92ULL << 40 | 94ULL << 32 | 2ULL << 1;      /* SYNC_ADD64 [r92] += r94 */
+	cmd[n++] = 1ULL << 56 | 92ULL << 48 | (mq->seqno_va & 0xffffffffffffULL); /* MOVE48 r92 <- seqno VA */
+	cmd[n++] = 1ULL << 56 | 94ULL << 48 | 1ULL;                          /* MOVE48 r94 <- 1 */
+	cmd[n++] = 51ULL << 56 | 92ULL << 40 | 94ULL << 32 | 2ULL << 1;      /* SYNC_ADD64 [r92] += r94 */
+	cmd[n++] = 0ULL;                                                      /* END */
+	while ((mq->insert + n * 8u) & 63u) cmd[n++] = 0ULL;
+	if (mq->insert + n * 8u - *(volatile uint64_t *)mq->user_out > mq->ring_size) {
+		ml_say("mali: selftest 4/6 FAIL: no room in the ring\n");
+		goto out;
+	}
+	for (unsigned i = 0; i < n; i++) {
+		*(uint64_t *)(mq->ring + ((mq->insert + i * 8u) & (mq->ring_size - 1u))) = cmd[i];
+	}
+	at = mq->insert & (mq->ring_size - 1u);
+	len = (uint64_t)n * 8u;
+	if (at + len <= mq->ring_size) {
+		ml_to_gpu((void *)(mq->ring + at), (size_t)len);
+	} else {
+		ml_to_gpu((void *)(mq->ring + at), (size_t)(mq->ring_size - at));
+		ml_to_gpu((void *)mq->ring, (size_t)(at + len - mq->ring_size));
+	}
+	mq->insert += len;
+	*(volatile uint64_t *)mq->user_in = mq->insert;
+	ml_to_gpu(mq->user_in, 16);
+	ml_group_kick((unsigned)ml_groups[g].slot, 0);
+	ml_say("mali: selftest 4/6 job submitted: %u instructions, page %#llx += %#x, seqno += 1\n",
+	    n, (unsigned long long)va, ML_SELFTEST_VALUE);
+
+	/* The GPU's writes land in its L2/LSC first: flush, then read through the processor's caches. */
+	for (unsigned t = 0; t < 500 && !(wrote && seq); t++) {
+		ml_flush_gpu();
+		ml_from_gpu((void *)mem, 8);
+		ml_from_gpu((void *)mq->seqno, 8);
+		wrote = *(volatile uint64_t *)mem == want;
+		seq = *mq->seqno >= 1;
+		if (!wrote || !seq) delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	as = ml_vms[vm].as;
+	if (!wrote) {
+		ml_say("mali: selftest 5/6 FAIL: word is %#llx, wanted %#llx (seqno=%llu, AS%u fault %#x @ %#llx, gpu st=%#x)\n",
+		    (unsigned long long)*(volatile uint64_t *)mem, (unsigned long long)want,
+		    (unsigned long long)*mq->seqno, as,
+		    ml_rd(M_AS0 + as * 0x40u + M_AS_FAULTSTATUS),
+		    (unsigned long long)ml_rd64(M_AS0 + as * 0x40u + M_AS_FAULTADDRESS),
+		    ml_rd(M_GPU_STATUS));
+		goto out;
+	}
+	ml_say("mali: selftest 5/6 GPU wrote %#llx through the VM's page tables\n",
+	    (unsigned long long)*(volatile uint64_t *)mem);
+	if (!seq) {
+		ml_say("mali: selftest 6/6 FAIL: seqno is %llu, wanted 1\n",
+		    (unsigned long long)*mq->seqno);
+		goto out;
+	}
+	ml_say("mali: selftest 6/6 seqno advanced to 1\n");
+	ok = true;
+
+out:
+	if (g >= 0) mt6899_mali_group_free(g);
+	if (h >= 0) mt6899_mali_heap_free(h);
+	if (mem != 0) ml_vm_kfree((unsigned)vm, va, mem, M_GPU_PAGE);
+	mt6899_mali_vm_free(vm);
+	ml_say("mali: selftest: %s\n", ok ? "PASS" : "FAIL");
+	return ok;
 }
 
 bool mt6899_mali_lost(int g, unsigned int q, uint64_t seqno)
@@ -1676,6 +1814,14 @@ darwin_mali_mt6899_init(void)
 	}
 
 	ml_kept = true;
+	/* mali_selftest=1: run the kernel's own smallest job through a fresh VM's page tables and report
+	 * steps 1..6 before any client starts; nothing is kept and no client queue is touched. */
+	{
+		uint32_t st = 0;
+		if (PE_parse_boot_argn("mali_selftest", &st, sizeof(st)) && st != 0) {
+			(void)ml_selftest();
+		}
+	}
 	klee_gpu_start();
 	ml_say("mali: mt6899: HakiosGPU (panthor) READY!\n");
 }
