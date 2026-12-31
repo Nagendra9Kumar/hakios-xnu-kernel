@@ -394,23 +394,27 @@ klee_usb_send(const void *header, uint32_t header_len, const void *data, uint32_
 		waited++;
 		lck_mtx_lock(g_lmux_tx_lock);
 	}
-	/* Frame length prefix (u32 LE) so MTU3 sends exact USB bulk transfers with ZLP on maxp boundary */
+	/* Frame length prefix (u32 LE) so MTU3 sends exact USB bulk transfers with ZLP on maxp boundary.
+	 * Stage into local head and publish g_lmux_tx_head once after a store barrier so tx_pump never sees a partial prefix. */
+	uint32_t head = g_lmux_tx_head;
 	uint8_t lbuf[4];
 	memcpy(lbuf, &total, 4);
 	for (uint32_t i = 0; i < 4; i++) {
-		g_lmux_tx[g_lmux_tx_head] = lbuf[i];
-		g_lmux_tx_head = (g_lmux_tx_head + 1u) % (uint32_t)sizeof(g_lmux_tx);
+		g_lmux_tx[head] = lbuf[i];
+		head = (head + 1u) % (uint32_t)sizeof(g_lmux_tx);
 	}
 	const uint8_t *hp = (const uint8_t *)header;
 	for (uint32_t i = 0; i < header_len; i++) {
-		g_lmux_tx[g_lmux_tx_head] = hp[i];
-		g_lmux_tx_head = (g_lmux_tx_head + 1u) % (uint32_t)sizeof(g_lmux_tx);
+		g_lmux_tx[head] = hp[i];
+		head = (head + 1u) % (uint32_t)sizeof(g_lmux_tx);
 	}
 	const uint8_t *dp = (const uint8_t *)data;
 	for (uint32_t i = 0; i < data_len; i++) {
-		g_lmux_tx[g_lmux_tx_head] = dp[i];
-		g_lmux_tx_head = (g_lmux_tx_head + 1u) % (uint32_t)sizeof(g_lmux_tx);
+		g_lmux_tx[head] = dp[i];
+		head = (head + 1u) % (uint32_t)sizeof(g_lmux_tx);
 	}
+	__asm__ volatile("dmb ishst" ::: "memory");
+	g_lmux_tx_head = head;
 	lck_mtx_unlock(g_lmux_tx_lock);
 	return true;
 }

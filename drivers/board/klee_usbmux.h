@@ -25,6 +25,8 @@
 #include <sys/socket.h>
 #include <sys/systm.h>
 
+extern void darwin_ufs_data_probe_submit(const uint8_t *data, uint32_t len);
+extern bool darwin_ufs_data32_feed(const uint8_t *data, uint32_t len);
 extern void klee_usbmux_iokit(int connected);
 extern int klee_usbmux_iokit_published(void);
 extern void darwin_tl(const char *fmt, ...) __printflike(1, 2);
@@ -144,13 +146,15 @@ lmux_conn_thread(void *parameter, __unused wait_result_t result)
 	static uint8_t bufs[LMUX_CONNS][LMUX_MAX_DATA];
 	uint8_t *buf = bufs[c - lmux_conns];
 	socket_t so = c->so;
+	size_t got = 0;
+	errno_t rerr = 0;
 
 	for (;;) {
 		struct iovec iov = { .iov_base = buf, .iov_len = LMUX_MAX_DATA };
 		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
-		size_t got = 0;
 		uint32_t seq;
-		errno_t rerr = sock_receive(so, &msg, 0, &got);
+		got = 0;
+		rerr = sock_receive(so, &msg, 0, &got);
 		if (rerr != 0 || got == 0) {
 			int avail = -1;
 			errno_t ierr = sock_ioctl(so, FIONREAD, &avail);
@@ -162,15 +166,23 @@ lmux_conn_thread(void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(lmux_lock);
 		if (!c->open) { lck_mtx_unlock(lmux_lock); break; }
 		seq = c->tx_seq;
+		uint32_t ack = c->rx_next;
 		c->tx_seq += (uint32_t)got;
 		lck_mtx_unlock(lmux_lock);
-		if (!lmux_send_tcp(c, LMUX_TH_ACK, seq, c->rx_next, buf, (uint32_t)got, true)) {
+		if (!lmux_send_tcp(c, LMUX_TH_ACK, seq, ack, buf, (uint32_t)got, true)) {
 			darwin_tl("klee usbmux: port %u<-%u usb_send failed\n", c->phone_port, c->host_port);
 			break;
 		}
 	}
 	lck_mtx_lock(lmux_lock);
-	if (c->open) lmux_send_tcp(c, LMUX_TH_RST, c->tx_seq, c->rx_next, NULL, 0, false);
+	if (c->open) {
+		uint32_t fin_seq = c->tx_seq, fin_ack = c->rx_next;
+		uint8_t fin_flags = (rerr == 0 && got == 0) ? (LMUX_TH_FIN | LMUX_TH_ACK) : LMUX_TH_RST;
+		if (fin_flags & LMUX_TH_FIN) c->tx_seq++;
+		lck_mtx_unlock(lmux_lock);
+		lmux_send_tcp(c, fin_flags, fin_seq, fin_ack, NULL, 0, false);
+		lck_mtx_lock(lmux_lock);
+	}
 	c->open = false;
 	while (c->sending) {
 		lck_mtx_unlock(lmux_lock);
@@ -304,7 +316,7 @@ lmux_tcp_input(const uint8_t *t, uint32_t len)
 	lck_mtx_lock(lmux_lock);
 	struct lmux_conn *c = lmux_find(host_port, phone_port);
 	if (!c || !c->open) { lck_mtx_unlock(lmux_lock); return; }
-	if (flags & (LMUX_TH_RST | LMUX_TH_FIN)) {
+	if (flags & LMUX_TH_RST) {
 		if (c->so && !c->klog) {
 			int avail = -1;
 			errno_t ierr = sock_ioctl(c->so, FIONREAD, &avail);
@@ -318,10 +330,14 @@ lmux_tcp_input(const uint8_t *t, uint32_t len)
 	}
 	lck_mtx_unlock(lmux_lock);
 	if (len > off && c->klog) {
+		/* Optional one-shot data probe manifest. Ordinary log input stays ignored. */
+		if (!darwin_ufs_data32_feed(t + off, len - off)) darwin_ufs_data_probe_submit(t + off, len - off);
 		lck_mtx_lock(lmux_lock);
+		uint32_t ack_seq = c->tx_seq;
 		c->rx_next = seq + (len - off);
+		uint32_t ack_val = c->rx_next;
 		lck_mtx_unlock(lmux_lock);
-		lmux_send_tcp(c, LMUX_TH_ACK, c->tx_seq, c->rx_next, NULL, 0, false);
+		lmux_send_tcp(c, LMUX_TH_ACK, ack_seq, ack_val, NULL, 0, false);
 	} else if (len > off) {
 		struct iovec iov = { .iov_base = (void *)(uintptr_t)(t + off), .iov_len = len - off };
 		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
@@ -336,17 +352,36 @@ lmux_tcp_input(const uint8_t *t, uint32_t len)
 		    t[off], (len - off > 1) ? t[off + 1] : 0, (len - off > 2) ? t[off + 2] : 0, (len - off > 3) ? t[off + 3] : 0);
 		lck_mtx_lock(lmux_lock);
 		c->sending--;
-		lck_mtx_unlock(lmux_lock);
 		if (err != 0) {
-			lck_mtx_lock(lmux_lock);
 			if (c->open) { c->open = false; sock_shutdown(c->so, SHUT_RDWR); }
 			lck_mtx_unlock(lmux_lock);
 			return;
 		}
-		lck_mtx_lock(lmux_lock);
+		uint32_t ack_seq = c->tx_seq;
 		c->rx_next = seq + (len - off);
+		uint32_t ack_val = c->rx_next;
 		lck_mtx_unlock(lmux_lock);
-		lmux_send_tcp(c, LMUX_TH_ACK, c->tx_seq, c->rx_next, NULL, 0, false);
+		lmux_send_tcp(c, LMUX_TH_ACK, ack_seq, ack_val, NULL, 0, false);
+	}
+	if (flags & LMUX_TH_FIN) {
+		lck_mtx_lock(lmux_lock);
+		if (c->open) {
+			if (c->so && !c->klog) {
+				int avail = -1;
+				errno_t ierr = sock_ioctl(c->so, FIONREAD, &avail);
+				darwin_tl("klee usbmux: port %u->%u fin fionread=%d(ierr=%d)\n",
+				    host_port, phone_port, avail, ierr);
+				sock_shutdown(c->so, SHUT_WR);
+			} else {
+				c->open = false;
+			}
+			c->rx_next = seq + (len - off) + 1;
+			uint32_t ack_seq = c->tx_seq, ack_val = c->rx_next;
+			lck_mtx_unlock(lmux_lock);
+			lmux_send_tcp(c, LMUX_TH_ACK, ack_seq, ack_val, NULL, 0, false);
+		} else {
+			lck_mtx_unlock(lmux_lock);
+		}
 	}
 }
 
