@@ -42,6 +42,96 @@ note(const char *format, ...)
 #undef printf                           /* (the driver's is its own: what the test prints is the test's) */
 #pragma GCC diagnostic pop
 
+/* (the MediaTek link-mode trial lives in the controller's own file, board/ufshc.c, which this test does not
+ * bring in: it drives the phone's registers. Its caller asks for the mode change and takes ENOTSUP to mean
+ * the link is as it is, which is what a host with no phone to ask is.) */
+int
+ufshc_mtk_set_mode(uint32_t gear, uint32_t lanes)
+{
+	(void)gear;
+	(void)lanes;
+	return ENOTSUP;
+}
+
+/* (the same for the Data probe and the extent-backed Data device that ufs.c brings in: APFS and the
+ * controller's write windows are the phone's, and a host with no phone answers ENOTSUP. Nothing here
+ * runs unless a scenario sets ufs_data_probe= or ufs_data32=, which none does.) */
+int
+apfs_nx_open(struct apfs_nx *nx, const struct apfs_dev *dev)
+{
+	(void)nx; (void)dev;
+	return ENOTSUP;
+}
+
+void
+apfs_nx_close(struct apfs_nx *nx)
+{
+	(void)nx;
+}
+
+int
+apfs_vol_open(struct apfs_nx *nx, uint32_t index, struct apfs_vol *vol)
+{
+	(void)nx; (void)index; (void)vol;
+	return ENOTSUP;
+}
+
+int
+apfs_inode_get(struct apfs_vol *vol, uint64_t obj_id, struct apfs_inode *ino)
+{
+	(void)vol; (void)obj_id; (void)ino;
+	return ENOTSUP;
+}
+
+int
+apfs_path_lookup(struct apfs_vol *vol, const char *path, uint64_t *file_id, uint8_t *d_type)
+{
+	(void)vol; (void)path; (void)file_id; (void)d_type;
+	return ENOTSUP;
+}
+
+int
+apfs_read_file(struct apfs_vol *vol, const struct apfs_inode *ino, struct apfs_cfile *cf,
+    uint64_t off, void *buf, size_t len, size_t *out)
+{
+	(void)vol; (void)ino; (void)cf; (void)off; (void)buf; (void)len; (void)out;
+	return ENOTSUP;
+}
+
+int
+apfs_file_in_place(struct apfs_vol *vol, const struct apfs_inode *ino, uint64_t *addr)
+{
+	(void)vol; (void)ino; (void)addr;
+	return ENOTSUP;
+}
+
+int
+apfs_write_in_place(struct apfs_vol *vol, uint64_t obj_id, uint64_t off, const void *buf, size_t len,
+    struct apfs_write_report *rep)
+{
+	(void)vol; (void)obj_id; (void)off; (void)buf; (void)len; (void)rep;
+	return ENOTSUP;
+}
+
+int
+ufshc_probe_write_block(uint8_t lun, uint64_t lba, const uint8_t *src)
+{
+	(void)lun; (void)lba; (void)src;
+	return ENOTSUP;
+}
+
+int
+ufshc_install_data_windows(uint8_t lun, const struct ufshc_write_range *ranges, uint32_t count)
+{
+	(void)lun; (void)ranges; (void)count;
+	return ENOTSUP;
+}
+
+void
+ufshc_revoke_data_windows(void)
+{
+}
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)

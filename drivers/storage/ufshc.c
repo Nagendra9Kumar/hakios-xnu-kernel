@@ -114,19 +114,66 @@
 #define IE_ENABLE_MASK      (IS_UTRCS | IS_FATAL)
 #define UIC_DME_GET         0x01u
 #define UIC_DME_SET         0x02u
+#define UIC_DME_PEER_GET    0x03u
+#define UIC_DME_PEER_SET    0x04u
 #define UIC_DME_LINKSTARTUP 0x16u
 /* UniPro PA attributes for HS power-mode change (verified on MT6899 klee v95-v97: HS-G1 ~97 MB/s). */
 #define PA_ACTIVETXDATALANES 0x1560u
+#define PA_CONNECTEDTXDATALANES 0x1561u
 #define PA_TXGEAR            0x1568u
 #define PA_TXTERMINATION     0x1569u
 #define PA_HSSERIES          0x156Au
 #define PA_PWRMODE           0x1571u
 #define PA_ACTIVERXDATALANES 0x1580u
+#define PA_CONNECTEDRXDATALANES 0x1581u
 #define PA_RXGEAR            0x1583u
 #define PA_RXTERMINATION     0x1584u
 #define PA_MAXRXHSGEAR       0x1587u
+#define PA_LOCALVERINFO      0x15A9u
 #define PA_TXHSADAPTTYPE     0x15D4u
 #define PA_PWRMODE_FAST_FAST 0x11u
+#define PA_INITIAL_ADAPT     1u
+#define PA_NO_ADAPT          3u
+/* Per-gear TX sync lengths: MediaTek raises each below 0x48 on both ends. */
+#define PA_TXHSG1SYNCLENGTH  0x1552u
+#define PA_TXHSG2SYNCLENGTH  0x1554u
+#define PA_TXHSG3SYNCLENGTH  0x1556u
+#define PA_TXHSG4SYNCLENGTH  0x15D0u
+#define PA_TXHSG5SYNCLENGTH  0x15D6u
+#define PA_SYNC_LENGTH_MIN   0x48u
+/* MT6899 topckgen: CLK_TOP_U_SEL (CLK_CFG_12[2:0]). Index 3 is the
+ * 273 MHz mainpll_d4_d2 (ufs_sel_min_src), index 7 the 499.2 MHz univpll_d5
+ * (ufs_sel_max_src) the vendor driver selects before HS-G4+ gear changes. */
+#define MTK_TOPCKGEN_PHYS    0x10000000ULL
+#define MTK_TOP_CLK_CFG_12   0x00D0u
+#define MTK_TOP_CLK_CFG_12_SET 0x00D4u
+#define MTK_TOP_CLK_CFG_12_CLR 0x00D8u
+#define MTK_TOP_CLK_UPDATE1  0x0008u
+#define MTK_TOP_MUX_UFS_UPD  (1u << 17)
+#define MTK_TOP_CKSTA_REG1   0x0234u
+#define MTK_TOP_UFS_CKSTA    (1u << 14)
+#define MTK_TOP_UFS_SEL_MASK 0x7u
+#define MTK_UFS_SEL_MIN      3u
+#define MTK_UFS_SEL_MAX      7u
+/* MT6899 DVFSRC: SW_REQ[6:4] requests a vcore level; CUR_TAR_GEAR[10:8]
+ * reports the level reached. mt6989_voltages = 575, 600, 650, 725, 825 mV,
+ * so level 2 is the 650 mV clock-scale-up minimum from the device tree. */
+#define MTK_DVFSRC_PHYS      0x1C00F000ULL
+#define MTK_DVFSRC_SW_REQ    0x0018u
+#define MTK_DVFSRC_CUR_TAR   0x06ACu
+#define MTK_DVFSRC_VCORE_SHIFT 4
+#define MTK_DVFSRC_VCORE_MASK 0x7u
+#define MTK_DVFSRC_GEAR_SHIFT 8
+#define MTK_DVFSRC_GEAR_MASK 0x7u
+#define MTK_VCORE_BOOST_LEVEL 2u
+/* MTK_SIP_VCOREFS_CONTROL (MTK_SIP_SMC_CMD(0x506)), which the secure
+ * firmware answers. MTK_SIP_DVFSRC_START releases the opp lock the
+ * bootloader leaves DVFSRC in: without it a request written to SW_REQ is
+ * written down and never acted on (drivers/soc/mediatek/mtk-dvfsrc-start.c,
+ * which the vendor's kernel sends before it asks for anything). */
+#define MTK_SIP_VCOREFS_CONTROL 0xC2000506ULL
+#define MTK_SIP_DVFSRC_INIT     0x00u
+#define MTK_SIP_DVFSRC_START    0x01u
 #define UPIU_NOP_OUT        0x00u
 #define UPIU_NOP_IN         0x20u
 #define UPIU_QUERY_REQ      0x16u
@@ -376,6 +423,15 @@ struct hc_write_window {
 };
 static struct hc_write_window hc_write_windows[MAX_WRITE_WINDOWS];
 static uint32_t hc_write_window_count;
+/* A separately gated, single-block, single-use validation lease. The
+ * immutable window becomes visible only during the synchronous probe write. */
+static struct hc_write_window hc_probe_window;
+static bool hc_probe_active, hc_probe_consumed;
+/* The live Data lease is immutable for one kernel boot. Each sorted window
+ * is a verified extent of the dedicated pinned F2FS image. */
+static struct hc_write_window hc_data_windows[UFSHC_DATA_MAX_WINDOWS];
+static uint32_t hc_data_count;
+static bool hc_data_active, hc_data_consumed;
 static uint8_t hc_write_lun = 0xff;
 static uint64_t hc_write_first, hc_write_end;   /* primary window summary for sysctls/reporting */
 static uint64_t hc_writes, hc_write_bytes, hc_write_errors, hc_flushes, hc_write_wait_us;
@@ -491,6 +547,14 @@ ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 	}
 	wwhy = hc_write_refusal_wins(upiu, dw0, hc_write_windows, hc_write_window_count);
 	if (wwhy == NULL) {
+		return true;
+	}
+	if (os_atomic_load(&hc_probe_active, acquire) &&
+	    hc_write_refusal_wins(upiu, dw0, &hc_probe_window, 1) == NULL) {
+		return true;
+	}
+	if (os_atomic_load(&hc_data_active, acquire) &&
+	    hc_write_refusal_wins(upiu, dw0, hc_data_windows, hc_data_count) == NULL) {
 		return true;
 	}
 	hc_refused++;
@@ -1340,6 +1404,9 @@ ufshc_add_write_window(uint8_t lun, uint64_t first, uint64_t end)
 	if (lun >= 8 || end <= first) {
 		return EINVAL;
 	}
+	if (os_atomic_load(&hc_probe_consumed, acquire) || os_atomic_load(&hc_data_consumed, acquire)) {
+		return EPERM;
+	}
 	for (uint32_t i = 0; i < hc_write_window_count; i++) {
 		if (hc_write_windows[i].lun == lun && hc_write_windows[i].first == first &&
 		    hc_write_windows[i].end == end) {
@@ -1354,6 +1421,10 @@ ufshc_add_write_window(uint8_t lun, uint64_t first, uint64_t end)
 		return EPERM;
 	}
 	lck_mtx_lock(&hc_lock);
+	if (os_atomic_load(&hc_probe_consumed, acquire) || os_atomic_load(&hc_data_consumed, acquire)) {
+		lck_mtx_unlock(&hc_lock);
+		return EPERM;
+	}
 	if (hc_write_window_count == 0) {
 		hc_write_lun = lun;
 		hc_write_first = first;
@@ -1381,7 +1452,8 @@ ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end)
 bool
 ufshc_can_write(void)
 {
-	return hc_usable && hc_in && !hc_dead && !hc_closed && hc_write_window_count != 0;
+	return hc_usable && hc_in && !hc_dead && !hc_closed &&
+	    (hc_write_window_count != 0 || os_atomic_load(&hc_probe_active, acquire) || os_atomic_load(&hc_data_active, acquire));
 }
 
 /*
@@ -1516,6 +1588,72 @@ ufshc_flush(uint8_t lun)
 		}
 	}
 	return e;
+}
+
+/* Single test block only, with no persistent write-window registration.
+ * The caller has verified the F2FS allocation, APFS file extent and block
+ * contents. There is no general write interface associated with this lease. */
+int
+ufshc_probe_write_block(uint8_t lun, uint64_t lba, const uint8_t *src)
+{
+	if (!hc_usable || !hc_in || hc_dead || hc_closed || lun >= 8 ||
+	    lba >= UINT64_MAX / BLOCK || !src || !hc_write_selftest()) {
+		return EPERM;
+	}
+	lck_mtx_lock(&hc_lock);
+	if (hc_write_window_count != 0 || os_atomic_load(&hc_data_consumed, acquire) || !os_atomic_cmpxchg(&hc_probe_consumed, false, true, acq_rel)) {
+		lck_mtx_unlock(&hc_lock);
+		return EPERM;
+	}
+	hc_probe_window = (struct hc_write_window){ .lun = lun, .first = lba, .end = lba + 1 };
+	os_atomic_store(&hc_probe_active, true, release);
+	lck_mtx_unlock(&hc_lock);
+	int error = ufshc_write(lun, lba * BLOCK, src, BLOCK);
+	if (error == 0) {
+		error = ufshc_flush(lun);
+	}
+	os_atomic_store(&hc_probe_active, false, release);
+	hc_say("ufs: native: single-block probe lease closed (error=%d)\n", error);
+	return error;
+}
+
+/* Install all extent windows atomically, after every range has passed
+ * validation. No individual partition or encompassing gap is authorized. */
+int
+ufshc_install_data_windows(uint8_t lun, const struct ufshc_write_range *ranges, uint32_t count)
+{
+	if (!hc_usable || !hc_in || hc_dead || hc_closed || lun >= 8 || !ranges ||
+	    count == 0 || count > UFSHC_DATA_MAX_WINDOWS || !hc_write_selftest()) {
+		return EPERM;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		if (ranges[i].first >= ranges[i].end || (i != 0 && ranges[i].first < ranges[i - 1].end)) {
+			return EINVAL;
+		}
+	}
+	lck_mtx_lock(&hc_lock);
+	if (hc_write_window_count != 0 || os_atomic_load(&hc_probe_consumed, acquire) ||
+	    os_atomic_load(&hc_data_consumed, acquire)) {
+		lck_mtx_unlock(&hc_lock);
+		return EPERM;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		hc_data_windows[i] = (struct hc_write_window){ .lun = lun, .first = ranges[i].first, .end = ranges[i].end };
+	}
+	hc_data_count = count;
+	os_atomic_store(&hc_data_consumed, true, release);
+	os_atomic_store(&hc_data_active, true, release);
+	lck_mtx_unlock(&hc_lock);
+	hc_say("ufs: native: dedicated Data lease, %u bounded windows on LUN %u\n", count, lun);
+	return 0;
+}
+
+/* Only used if the validated device could not be published. A revoked
+ * lease is never installed again in the same boot. */
+void
+ufshc_revoke_data_windows(void)
+{
+	os_atomic_store(&hc_data_active, false, release);
 }
 
 /* ---- the proof, and the switches ---- */
@@ -1895,16 +2033,44 @@ hc_mtk_smc(uint64_t cmd, uint64_t v1)
 	return x0;
 }
 
+/* An SMC of the vendor's secure interface with a function id of its own:
+ * x0 is the function, x1 the operation, x2 its first argument. The answer
+ * is in x0 (the secure side answers 0 when it did the work) and x1. */
+static uint64_t
+hc_mtk_smc_fn(uint64_t func, uint64_t op, uint64_t arg, uint64_t *ret1)
+{
+	register uint64_t x0 __asm__("x0") = func;
+	register uint64_t x1 __asm__("x1") = op;
+	register uint64_t x2 __asm__("x2") = arg;
+	register uint64_t x3 __asm__("x3") = 0;
+	register uint64_t x4 __asm__("x4") = 0;
+	register uint64_t x5 __asm__("x5") = 0;
+	register uint64_t x6 __asm__("x6") = 0;
+	register uint64_t x7 __asm__("x7") = 0;
+
+	__asm__ volatile("smc #0"
+	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+	    :
+	    : "memory");
+	if (ret1 != NULL) {
+		*ret1 = x1;
+	}
+	return x0;
+}
+
 static int
-hc_uic_dme_set(uint16_t attr, uint32_t val)
+hc_uic_dme_set_attr(uint16_t attr, uint32_t val, bool peer)
 {
 	uint32_t status;
 
+	if (!hc_wait_reg(UFSHC_HCS, HCS_UCRDY, HCS_UCRDY, 100000)) {
+		return ETIMEDOUT;
+	}
 	hc_write(UFSHC_IS, IS_UCCS);
 	hc_write(UFSHC_UICCMDARG1, (uint32_t)attr << 16);
 	hc_write(UFSHC_UICCMDARG2, 0);
 	hc_write(UFSHC_UICCMDARG3, val);
-	hc_write(UFSHC_UICCMD, UIC_DME_SET);
+	hc_write(UFSHC_UICCMD, peer ? UIC_DME_PEER_SET : UIC_DME_SET);
 	if (!hc_wait_reg(UFSHC_IS, IS_UCCS, IS_UCCS, 100000)) {
 		return ETIMEDOUT;
 	}
@@ -1914,15 +2080,24 @@ hc_uic_dme_set(uint16_t attr, uint32_t val)
 }
 
 static int
-hc_uic_dme_get(uint16_t attr, uint32_t *val)
+hc_uic_dme_set(uint16_t attr, uint32_t val)
+{
+	return hc_uic_dme_set_attr(attr, val, false);
+}
+
+static int
+hc_uic_dme_get_attr(uint16_t attr, uint32_t *val, bool peer)
 {
 	uint32_t status;
 
+	if (!hc_wait_reg(UFSHC_HCS, HCS_UCRDY, HCS_UCRDY, 100000)) {
+		return ETIMEDOUT;
+	}
 	hc_write(UFSHC_IS, IS_UCCS);
 	hc_write(UFSHC_UICCMDARG1, (uint32_t)attr << 16);
 	hc_write(UFSHC_UICCMDARG2, 0);
 	hc_write(UFSHC_UICCMDARG3, 0);
-	hc_write(UFSHC_UICCMD, UIC_DME_GET);
+	hc_write(UFSHC_UICCMD, peer ? UIC_DME_PEER_GET : UIC_DME_GET);
 	if (!hc_wait_reg(UFSHC_IS, IS_UCCS, IS_UCCS, 100000)) {
 		return ETIMEDOUT;
 	}
@@ -1935,6 +2110,12 @@ hc_uic_dme_get(uint16_t attr, uint32_t *val)
 	return 0;
 }
 
+static int
+hc_uic_dme_get(uint16_t attr, uint32_t *val)
+{
+	return hc_uic_dme_get_attr(attr, val, false);
+}
+
 /* Strictly scoped slot-0 device command helper for MediaTek cold-init only (before poller / hc_usable). */
 static int
 hc_slot0_devcmd(const uint8_t upiu[32], uint8_t want_rsp_type, uint8_t rsp_out[32])
@@ -1944,6 +2125,9 @@ hc_slot0_devcmd(const uint8_t upiu[32], uint8_t want_rsp_type, uint8_t rsp_out[3
 	uint64_t started;
 	uint32_t ocs;
 
+	if (hc_read(UFSHC_UTRLDBR) & 1u) {
+		return EBUSY;
+	}
 	hc_put(s->ucd, upiu, 32);
 	for (uint32_t i = 8; i < UCD_PRDT / 4; i++) {
 		s->ucd[i] = 0;
@@ -1963,6 +2147,7 @@ hc_slot0_devcmd(const uint8_t upiu[32], uint8_t want_rsp_type, uint8_t rsp_out[3
 	while (hc_read(UFSHC_UTRLDBR) & 1u) {
 		if (hc_us_since(started) > 500000ULL) {
 			hc_write(UFSHC_UTRLCLR, ~1u);
+			(void)hc_wait_reg(UFSHC_UTRLDBR, 1u, 0, 50000);
 			return ETIMEDOUT;
 		}
 		__builtin_arm_yield();
@@ -1991,6 +2176,9 @@ hc_mtk_nop_out(void)
 		if (err == 0) {
 			hc_say("ufs: mtk: NOP OUT -> NOP IN ok (try %d)\n", try + 1);
 			return 0;
+		}
+		if (err == EBUSY || (hc_read(UFSHC_UTRLDBR) & 1u)) {
+			break;
 		}
 		delay(2000);
 	}
@@ -2266,41 +2454,513 @@ ufshc_probe_lun(uint8_t lun, struct ufshc_lun_info *info)
 	return 0;
 }
 
-static void
-hc_mtk_gear_up(void)
-{
-	uint32_t want = 1, max_gear = 0, read_pm = 0, hcs, upmcrs;
-	int rc;
+struct hc_mtk_link_mode {
+	uint32_t gear_tx, gear_rx, lanes_tx, lanes_rx;
+};
 
-	PE_parse_boot_argn("ufs_hs", &want, sizeof(want));
-	if (want == 0) {
-		hc_say("ufs: mtk: ufs_hs=0, staying in PWM mode\n");
+static struct hc_mtk_link_mode hc_mtk_current, hc_mtk_max;
+static bool hc_mtk_mode_valid, hc_mtk_caps_valid;
+static uint32_t hc_mtk_unipro;
+
+static bool
+hc_mtk_mode_equal(const struct hc_mtk_link_mode *a, const struct hc_mtk_link_mode *b)
+{
+	return a->gear_tx == b->gear_tx && a->gear_rx == b->gear_rx &&
+	    a->lanes_tx == b->lanes_tx && a->lanes_rx == b->lanes_rx;
+}
+
+static int
+hc_mtk_read_mode(struct hc_mtk_link_mode *mode, uint32_t *power, uint32_t *series)
+{
+	int e;
+	if ((e = hc_uic_dme_get(PA_TXGEAR, &mode->gear_tx)) != 0 ||
+	    (e = hc_uic_dme_get(PA_RXGEAR, &mode->gear_rx)) != 0 ||
+	    (e = hc_uic_dme_get(PA_ACTIVETXDATALANES, &mode->lanes_tx)) != 0 ||
+	    (e = hc_uic_dme_get(PA_ACTIVERXDATALANES, &mode->lanes_rx)) != 0 ||
+	    (e = hc_uic_dme_get(PA_PWRMODE, power)) != 0 ||
+	    (e = hc_uic_dme_get(PA_HSSERIES, series)) != 0) {
+		return e;
+	}
+	return 0;
+}
+
+/* HS-G4 and HS-G5 on MT6899 need the 499.2 MHz ufs_sel parent and the 650 mV
+ * vcore level the vendor driver asks for before a gear change. The state found
+ * at link setup is remembered and put back after a lower-gear change. */
+static vm_offset_t hc_mtk_top_va, hc_mtk_dvfs_va;
+static uint32_t hc_mtk_sel_orig, hc_mtk_vcore_orig, hc_mtk_vcore_gear;
+static bool hc_mtk_clk_valid, hc_mtk_clk_boosted, hc_mtk_dvfsrc_started;
+static bool hc_mtk_boost_allowed;
+
+/* The vcore level the secure firmware has reached: CUR_TAR_GEAR[10:8], which
+ * mt6989_wait_for_vcore_level reads the same way. Level 0 is the lowest
+ * voltage of MT6899's table (575 mV) and level 4 the highest (825 mV). */
+static uint32_t
+hc_mtk_vcore_reached(void)
+{
+	if (hc_mtk_dvfs_va == 0) {
+		return 0;
+	}
+	return (rd(hc_mtk_dvfs_va + MTK_DVFSRC_CUR_TAR) >> MTK_DVFSRC_GEAR_SHIFT) &
+	    MTK_DVFSRC_GEAR_MASK;
+}
+
+static int
+hc_mtk_clk_state_init(void)
+{
+	if (hc_mtk_clk_valid) {
+		return 0;
+	}
+	if (hc_mtk_top_va == 0) {
+		hc_mtk_top_va = ml_io_map((vm_offset_t)MTK_TOPCKGEN_PHYS, 0x1000);
+	}
+	if (hc_mtk_dvfs_va == 0) {
+		hc_mtk_dvfs_va = ml_io_map((vm_offset_t)MTK_DVFSRC_PHYS, 0x1000);
+	}
+	if (hc_mtk_top_va == 0 || hc_mtk_dvfs_va == 0) {
+		return ENXIO;
+	}
+	hc_mtk_sel_orig = rd(hc_mtk_top_va + MTK_TOP_CLK_CFG_12) & MTK_TOP_UFS_SEL_MASK;
+	hc_mtk_vcore_orig = (rd(hc_mtk_dvfs_va + MTK_DVFSRC_SW_REQ) >> MTK_DVFSRC_VCORE_SHIFT) &
+	    MTK_DVFSRC_VCORE_MASK;
+	hc_mtk_vcore_gear = hc_mtk_vcore_reached();
+	hc_mtk_clk_valid = true;
+	return 0;
+}
+
+/* Write the vcore level the software asks for: SW_REQ[6:4], the field the
+ * vendor's mt6873_set_vcore_level writes. The value that is there is read
+ * back and given back. */
+static uint32_t
+hc_mtk_vcore_request(uint32_t level)
+{
+	uint32_t before, req, after;
+
+	if (!hc_mtk_clk_valid) {
+		return 0;
+	}
+	before = rd(hc_mtk_dvfs_va + MTK_DVFSRC_SW_REQ);
+	req = (before & ~(MTK_DVFSRC_VCORE_MASK << MTK_DVFSRC_VCORE_SHIFT)) |
+	    ((level & MTK_DVFSRC_VCORE_MASK) << MTK_DVFSRC_VCORE_SHIFT);
+	wr(hc_mtk_dvfs_va + MTK_DVFSRC_SW_REQ, req);
+	darwin_barrier();
+	after = rd(hc_mtk_dvfs_va + MTK_DVFSRC_SW_REQ);
+	return after;
+}
+
+/* Ask the secure firmware for a vcore level and wait for it to arrive.
+ *
+ * The request is the one the vendor's regulator makes: SW_REQ[6:4], as
+ * mt6873_set_vcore_level writes it. The wait is the one the vendor's
+ * mt6989_wait_for_vcore_level makes: CUR_TAR_GEAR[10:8].
+ *
+ * The bootloader leaves DVFSRC locked at one opp, and the vendor's kernel
+ * releases that lock with an SMC (MTK_SIP_DVFSRC_START) before it asks for
+ * anything. Without that SMC the request is written down and never acted
+ * on: the level does not move, and the wait times out. So the SMC comes
+ * first, and its answer is read: the secure side answers 0 when it did the
+ * work, and something else when it did not know the call. */
+static int
+hc_mtk_vcore_set(uint32_t level)
+{
+	uint32_t before, req, after, gear_before, reached;
+	uint64_t start, r0;
+
+	if (!hc_mtk_clk_valid) {
+		return ENXIO;
+	}
+	if (!hc_mtk_dvfsrc_started) {
+		uint64_t init1 = 0, start1 = 0;
+		/* The vendor driver's probe sends INIT before its late-init
+		 * START (mtk-dvfsrc.c: arm_smccc_smc(VCOREFS_CONTROL,
+		 * MTK_SIP_DVFSRC_INIT, flag, vmode) then mtk-dvfsrc-start.c
+		 * START). INIT is what enables DVFSRC on the secure side;
+		 * without it the SW_REQ write is still not acted on. */
+		r0 = hc_mtk_smc_fn(MTK_SIP_VCOREFS_CONTROL, MTK_SIP_DVFSRC_INIT, 0, &init1);
+		darwin_say("ufs: mtk: dvfsrc init SMC: r0=%llu r1=%llu\n", r0, init1);
+		if (r0 != 0) {
+			darwin_say("ufs: mtk: dvfsrc init refused; vcore left alone\n");
+			return ENOTSUP;
+		}
+		r0 = hc_mtk_smc_fn(MTK_SIP_VCOREFS_CONTROL, MTK_SIP_DVFSRC_START, 0, &start1);
+		if (r0 != 0) {
+			darwin_say("ufs: mtk: dvfsrc start SMC refused (%llu); vcore left alone\n", r0);
+			return ENOTSUP;
+		}
+		hc_mtk_dvfsrc_started = true;
+		darwin_say("ufs: mtk: dvfsrc started (the bootloader's opp lock released)\n");
+	}
+	before = rd(hc_mtk_dvfs_va + MTK_DVFSRC_SW_REQ);
+	gear_before = hc_mtk_vcore_reached();
+	req = (before & ~(MTK_DVFSRC_VCORE_MASK << MTK_DVFSRC_VCORE_SHIFT)) |
+	    ((level & MTK_DVFSRC_VCORE_MASK) << MTK_DVFSRC_VCORE_SHIFT);
+	after = hc_mtk_vcore_request(level);
+	start = mach_absolute_time();
+	while (hc_mtk_vcore_reached() < level) {
+		if (hc_us_since(start) > 2000) {
+			darwin_say("ufs: mtk: vcore %u timeout: sw_req %08x->%08x->%08x gear %u->%u\n",
+			    level, before, req, after, gear_before, hc_mtk_vcore_reached());
+			return ETIMEDOUT;
+		}
+		__builtin_arm_yield();
+	}
+	reached = hc_mtk_vcore_reached();
+	darwin_say("ufs: mtk: vcore %u: sw_req %08x->%08x->%08x gear %u->%u\n",
+	    level, before, req, after, gear_before, reached);
+	return 0;
+}
+
+/* Put the vcore request back to what it was, and wait (bounded) for the
+ * level to come back down to the one the link had. The bootloader left
+ * DVFSRC locked; the lock is not taken again, as the vendor's kernel does
+ * not take it back either. */
+static void
+hc_mtk_vcore_restore(void)
+{
+	uint32_t before, req, gear_before;
+	uint64_t start;
+
+	if (!hc_mtk_clk_valid || !hc_mtk_clk_boosted) {
 		return;
 	}
-	if (want > 3) {
-		want = 3;
+	before = rd(hc_mtk_dvfs_va + MTK_DVFSRC_SW_REQ);
+	gear_before = hc_mtk_vcore_reached();
+	if (((before >> MTK_DVFSRC_VCORE_SHIFT) & MTK_DVFSRC_VCORE_MASK) == hc_mtk_vcore_orig) {
+		return;
 	}
-	(void)hc_uic_dme_get(PA_MAXRXHSGEAR, &max_gear);
-	if (max_gear != 0 && want > max_gear) {
-		want = max_gear;
+	req = hc_mtk_vcore_request(hc_mtk_vcore_orig);
+	start = mach_absolute_time();
+	while (hc_mtk_vcore_reached() > hc_mtk_vcore_gear) {
+		if (hc_us_since(start) > 2000) {
+			darwin_say("ufs: mtk: vcore restore: gear %u did not come back to %u\n",
+			    hc_mtk_vcore_reached(), hc_mtk_vcore_gear);
+			break;
+		}
+		__builtin_arm_yield();
 	}
-	(void)hc_uic_dme_set(PA_TXTERMINATION, 1);
-	(void)hc_uic_dme_set(PA_RXTERMINATION, 1);
-	(void)hc_uic_dme_set(PA_ACTIVETXDATALANES, 1);
-	(void)hc_uic_dme_set(PA_ACTIVERXDATALANES, 1);
-	(void)hc_uic_dme_set(PA_HSSERIES, 2); /* Rate B */
-	(void)hc_uic_dme_set(PA_TXGEAR, want);
-	(void)hc_uic_dme_set(PA_RXGEAR, want);
-	(void)hc_uic_dme_set(PA_TXHSADAPTTYPE, 3); /* NO_ADAPT */
+	darwin_say("ufs: mtk: vcore restored: sw_req %08x->%08x gear %u->%u\n",
+	    before, req, gear_before, hc_mtk_vcore_reached());
+}
+
+/* The clock parent, as the vendor's clk_set_parent() writes it: clear the
+ * field, set it, write the update bit, and wait for CKSTA to read 0
+ * (clk-mux.c). */
+static int
+hc_mtk_ufs_sel_set(uint32_t index)
+{
+	uint32_t cur;
+	uint64_t start;
+
+	if (!hc_mtk_clk_valid) {
+		return ENXIO;
+	}
+	cur = rd(hc_mtk_top_va + MTK_TOP_CLK_CFG_12) & MTK_TOP_UFS_SEL_MASK;
+	if (cur != index) {
+		wr(hc_mtk_top_va + MTK_TOP_CLK_CFG_12_CLR, MTK_TOP_UFS_SEL_MASK);
+		wr(hc_mtk_top_va + MTK_TOP_CLK_CFG_12_SET, index);
+		darwin_barrier();
+		wr(hc_mtk_top_va + MTK_TOP_CLK_UPDATE1, MTK_TOP_MUX_UFS_UPD);
+		darwin_barrier();
+	}
+	start = mach_absolute_time();
+	while ((rd(hc_mtk_top_va + MTK_TOP_CKSTA_REG1) & MTK_TOP_UFS_CKSTA) != 0) {
+		if (hc_us_since(start) > 1000) {
+			return ETIMEDOUT;
+		}
+		__builtin_arm_yield();
+	}
+	return (rd(hc_mtk_top_va + MTK_TOP_CLK_CFG_12) & MTK_TOP_UFS_SEL_MASK) == index ? 0 : EIO;
+}
+
+/* The clock parent the higher gear needs, put in place before the link is
+ * up: the vendor sets the source clock once, at setup, and changing it
+ * under a running link is not something it does. It is left where it is
+ * when the gear wanted is one the link already runs at. */
+static int
+hc_mtk_clk_prepare(bool want_high)
+{
+	int e = hc_mtk_clk_state_init();
+	if (e != 0) {
+		return e;
+	}
+	if (!want_high || hc_mtk_sel_orig == MTK_UFS_SEL_MAX) {
+		return 0;
+	}
+	e = hc_mtk_ufs_sel_set(MTK_UFS_SEL_MAX);
+	darwin_say("ufs: mtk: clock parent %u -> %u (%d)\n",
+	    hc_mtk_sel_orig, MTK_UFS_SEL_MAX, e);
+	return e;
+}
+
+/* The clock and the voltage the HS-G4+ link needs, before the gear change:
+ * the clock parent must be the 499.2 MHz one, and the vcore must be the
+ * 650 mV level the device tree's clk-scale-up-vcore-min asks for. When
+ * either cannot be had, nothing on the link is changed. */
+static int
+hc_mtk_clk_boost(void)
+{
+	int e = hc_mtk_clk_state_init();
+	uint32_t cur;
+
+	if (e != 0) {
+		return e;
+	}
+	if (hc_mtk_clk_boosted) {
+		return 0;
+	}
+	cur = rd(hc_mtk_top_va + MTK_TOP_CLK_CFG_12) & MTK_TOP_UFS_SEL_MASK;
+	if (cur != MTK_UFS_SEL_MAX) {
+		darwin_say("ufs: mtk: clock parent is %u, not the 499.2 MHz one\n", cur);
+		return ENOTSUP;
+	}
+	/* The voltage comes up before the clock is scaled up: the level the
+	 * device tree asks for is 650 mV, and the level already reached may
+	 * be it already, in which case nothing is written and nothing is
+	 * asked of the secure firmware. */
+	if (hc_mtk_vcore_reached() < MTK_VCORE_BOOST_LEVEL) {
+		if ((e = hc_mtk_vcore_set(MTK_VCORE_BOOST_LEVEL)) != 0) {
+			/* The request is put back to what it was, so that the
+			 * secure firmware is not left asking for a level the
+			 * link does not need. */
+			hc_mtk_vcore_request(hc_mtk_vcore_orig);
+			return e;
+		}
+	}
+	hc_mtk_clk_boosted = true;
+	return 0;
+}
+
+static void
+hc_mtk_clk_restore(void)
+{
+	if (!hc_mtk_clk_valid || !hc_mtk_clk_boosted) {
+		return;
+	}
+	hc_mtk_vcore_restore();
+	hc_mtk_clk_boosted = false;
+}
+
+/* MediaTek raises every per-gear TX sync length below 0x48 on both ends
+ * before an HS power mode change. */
+static void
+hc_mtk_adjust_sync_length(void)
+{
+	static const uint16_t attrs[] = {
+		PA_TXHSG1SYNCLENGTH, PA_TXHSG2SYNCLENGTH, PA_TXHSG3SYNCLENGTH,
+		PA_TXHSG4SYNCLENGTH, PA_TXHSG5SYNCLENGTH,
+	};
+	uint32_t val;
+
+	for (unsigned i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
+		if (hc_uic_dme_get(attrs[i], &val) == 0 && val < PA_SYNC_LENGTH_MIN) {
+			(void)hc_uic_dme_set(attrs[i], PA_SYNC_LENGTH_MIN);
+		}
+		if (hc_uic_dme_get_attr(attrs[i], &val, true) == 0 && val < PA_SYNC_LENGTH_MIN) {
+			(void)hc_uic_dme_set_attr(attrs[i], PA_SYNC_LENGTH_MIN, true);
+		}
+	}
+}
+
+static int
+hc_mtk_program_mode(const struct hc_mtk_link_mode *mode)
+{
+	struct hc_mtk_link_mode actual = { 0 };
+	uint32_t power = 0, series = 0, hcs, status;
+	uint32_t ahit = hc_read(UFSHC_AHIT);
+	/* U-Boot and MediaTek use local RX capability and peer RX capability
+	 * for host RX and TX respectively. MediaTek selects initial adaptation
+	 * for HS-G4+ on UniPro 1.8+, and no adaptation below G4. */
+	uint32_t adapt = mode->gear_tx >= 4 ? PA_INITIAL_ADAPT : PA_NO_ADAPT;
+	bool high = mode->gear_tx >= 4 || mode->gear_rx >= 4;
+	const struct { uint16_t attr; uint32_t value; } settings[] = {
+		{ PA_TXTERMINATION, 1 }, { PA_RXTERMINATION, 1 },
+		{ PA_ACTIVETXDATALANES, mode->lanes_tx }, { PA_ACTIVERXDATALANES, mode->lanes_rx },
+		{ PA_HSSERIES, 2 }, { PA_TXGEAR, mode->gear_tx }, { PA_RXGEAR, mode->gear_rx },
+		{ PA_TXHSADAPTTYPE, adapt },
+	};
+	int e = 0;
+	if (hc_read(UFSHC_UTRLDBR) != 0) {
+		return EBUSY;
+	}
+	if (high) {
+		/* The clock parent and vcore go up before the gear change; when
+		 * they cannot be raised and read back, no link change is tried. */
+		if (!hc_mtk_boost_allowed) {
+			darwin_say("ufs: mtk: clock/vcore boost disabled (ufs_boost=0); HS-G%u not attempted\n",
+			    MAX(mode->gear_tx, mode->gear_rx));
+			return ENOTSUP;
+		}
+		e = hc_mtk_clk_boost();
+		if (e != 0) {
+			darwin_say("ufs: mtk: clock/vcore boost unavailable (%d); HS-G%u not attempted\n",
+			    e, MAX(mode->gear_tx, mode->gear_rx));
+			return ENOTSUP;
+		}
+		hc_mtk_adjust_sync_length();
+	}
+	hc_write(UFSHC_AHIT, 0);
+	for (unsigned i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
+		e = hc_uic_dme_set(settings[i].attr, settings[i].value);
+		if (e != 0) {
+			darwin_say("ufs: mtk: DME_SET %#x=%u failed (%d)\n", settings[i].attr, settings[i].value, e);
+			goto out;
+		}
+	}
 	hc_write(UFSHC_IS, IS_UPMS);
-	rc = hc_uic_dme_set(PA_PWRMODE, PA_PWRMODE_FAST_FAST);
-	(void)hc_wait_reg(UFSHC_IS, IS_UPMS, IS_UPMS, 200000);
+	e = hc_uic_dme_set(PA_PWRMODE, PA_PWRMODE_FAST_FAST);
+	if (e == 0 && !hc_wait_reg(UFSHC_IS, IS_UPMS, IS_UPMS, 200000)) {
+		e = ETIMEDOUT;
+	}
 	hc_write(UFSHC_IS, IS_UPMS);
 	hcs = hc_read(UFSHC_HCS);
-	upmcrs = (hcs >> 8) & 7u;
-	(void)hc_uic_dme_get(PA_PWRMODE, &read_pm);
-	hc_say("ufs: mtk: HS-G%u (max=%u) pwrHS rc=%d pm=%#x upmcrs=%u hcs=%08x\n",
-	    want, max_gear, rc, read_pm, upmcrs, hcs);
+	status = (hcs >> 8) & 7u;
+	if (e == 0 && status != 1) {
+		e = EIO; /* UFSHCI PWR_LOCAL completion */
+	}
+	if (e == 0) {
+		e = hc_mtk_read_mode(&actual, &power, &series);
+	}
+	if (e == 0 && (!hc_mtk_mode_equal(mode, &actual) ||
+	    power != PA_PWRMODE_FAST_FAST || series != 2)) {
+		e = EIO;
+	}
+	darwin_say("ufs: mtk: PMC request TXG%u/%uL RXG%u/%uL adapt=%u result=%d TXG%u/%uL RXG%u/%uL pm=%#x rate=%u upmcrs=%u\n",
+	    mode->gear_tx, mode->lanes_tx, mode->gear_rx, mode->lanes_rx, adapt, e,
+	    actual.gear_tx, actual.lanes_tx, actual.gear_rx, actual.lanes_rx, power, series, status);
+out:
+	hc_write(UFSHC_AHIT, ahit);
+	/* Scale down after a successful lower-gear change, as the vendor does. */
+	if (e == 0 && !high && hc_mtk_clk_boosted) {
+		hc_mtk_clk_restore();
+	}
+	return e;
+}
+
+static bool
+hc_mtk_gear_up(void)
+{
+	struct hc_mtk_link_mode mode = { 0 };
+	uint32_t want = 1, local = 0, peer = 0, tx = 0, rx = 0;
+	uint32_t boost = 1;
+	/* ufs_hs=N: the highest HS gear to try, 1 through 5 (0 keeps PWM mode).
+	 * The first mode is capped at HS-G3 with one lane; the higher gears are
+	 * staged only with ufs_lanes=2 and a verified link capability. */
+	PE_parse_boot_argn("ufs_hs", &want, sizeof(want));
+	/* ufs_boost=0: leave the clock parent and the vcore alone, and with
+	 * them every gear above the verified HS-G3. */
+	PE_parse_boot_argn("ufs_boost", &boost, sizeof(boost));
+	hc_mtk_boost_allowed = boost != 0;
+	hc_mtk_mode_valid = false;
+	hc_mtk_caps_valid = false;
+	if (want == 0) {
+		darwin_say("ufs: mtk: ufs_hs=0, staying in PWM mode\n");
+		return hc_mtk_nop_out() == 0;
+	}
+	int le = hc_uic_dme_get(PA_MAXRXHSGEAR, &local);
+	int pe = hc_uic_dme_get_attr(PA_MAXRXHSGEAR, &peer, true);
+	int te = hc_uic_dme_get(PA_CONNECTEDTXDATALANES, &tx);
+	int re = hc_uic_dme_get(PA_CONNECTEDRXDATALANES, &rx);
+	(void)hc_uic_dme_get(PA_LOCALVERINFO, &hc_mtk_unipro);
+	hc_mtk_caps_valid = le == 0 && pe == 0 && te == 0 && re == 0 &&
+	    local >= 1 && local <= 5 && peer >= 1 && peer <= 5 &&
+	    tx >= 1 && tx <= 2 && rx >= 1 && rx <= 2;
+	hc_mtk_max = (struct hc_mtk_link_mode){ peer, local, tx, rx };
+	/* the four numbers after "err=" are what the four reads above returned:
+	 * 0 each means every one of them was read */
+	darwin_say("ufs: mtk: caps TXG%u RXG%u TXlanes=%u RXlanes=%u UniPro=%u valid=%u (err=%d/%d/%d/%d)\n",
+	    peer, local, tx, rx, hc_mtk_unipro, hc_mtk_caps_valid, pe, le, te, re);
+	if (hc_mtk_clk_state_init() == 0) {
+		darwin_say("ufs: mtk: clock ufs_sel=%u vcore_req=%u vcore_gear=%u boost=%u\n",
+		    hc_mtk_sel_orig, hc_mtk_vcore_orig, hc_mtk_vcore_gear, hc_mtk_boost_allowed);
+	} else {
+		darwin_say("ufs: mtk: clock state unreadable; HS-G4+ disabled\n");
+		hc_mtk_boost_allowed = false;
+	}
+
+	/* The clock parent the higher gear needs is put in place before the
+	 * link is up: the vendor sets the source clock once, at setup. */
+	if (hc_mtk_boost_allowed && want >= 4) {
+		(void)hc_mtk_clk_prepare(true);
+	}
+
+	/* Establish Boot37's known single-lane HS-G3 (or the requested lower
+	 * gear) before publishing any device or attempting an upgrade. */
+	want = MIN(want, 3u);
+	if (!hc_mtk_boost_allowed) {
+		want = MIN(want, 3u);
+	}
+	mode.gear_rx = local >= 1 && local <= 5 ? MIN(want, local) : want;
+	mode.gear_tx = peer >= 1 && peer <= 5 ? MIN(want, peer) : mode.gear_rx;
+	mode.lanes_tx = mode.lanes_rx = 1;
+	int e = hc_mtk_program_mode(&mode);
+	if (hc_mtk_nop_out() != 0) {
+		darwin_say("ufs: mtk: baseline link unusable; storage initialization stopped\n");
+		return false;
+	}
+	if (e == 0) {
+		hc_mtk_current = mode;
+		hc_mtk_mode_valid = true;
+	} else {
+		darwin_say("ufs: mtk: baseline NOP succeeded but mode readback failed; skipping upgrades\n");
+	}
+	return true;
+}
+
+/* Called only during standalone initialization, after partition discovery and
+ * before publishing device nodes. A failed trial restores the verified mode.
+ * An unverified rollback stops initialization instead of exposing storage. */
+int
+ufshc_mtk_set_mode(uint32_t gear, uint32_t lanes)
+{
+	struct hc_mtk_link_mode old = hc_mtk_current;
+	struct hc_mtk_link_mode next = { gear, gear, lanes, lanes };
+	int e;
+
+	if (!hc_mtk_mode_valid || !hc_mtk_caps_valid || !hc_standalone ||
+	    hc_irq_active || hc_dead || gear < 1 || gear > 5 || lanes < 1 || lanes > 2 ||
+	    gear > hc_mtk_max.gear_tx || gear > hc_mtk_max.gear_rx ||
+	    lanes > hc_mtk_max.lanes_tx || lanes > hc_mtk_max.lanes_rx ||
+	    (gear >= 4 && hc_mtk_unipro < 5)) {
+		return ENOTSUP;
+	}
+	lck_mtx_lock(&hc_lock);
+	if (hc_in_flight || hc_waiting || hc_read(UFSHC_UTRLDBR)) {
+		lck_mtx_unlock(&hc_lock);
+		return EBUSY;
+	}
+	if (hc_mtk_mode_equal(&old, &next)) {
+		lck_mtx_unlock(&hc_lock);
+		return 0;
+	}
+	e = hc_mtk_program_mode(&next);
+	if (e == ENOTSUP) {
+		/* Nothing was changed on the link; the verified mode stays. */
+		lck_mtx_unlock(&hc_lock);
+		return ENOTSUP;
+	}
+	if (e == 0) {
+		e = hc_mtk_nop_out();
+	}
+	if (e == 0) {
+		hc_mtk_current = next;
+		darwin_say("ufs: mtk: HS-G%u/%u lanes verified by readback and NOP\n", gear, lanes);
+		lck_mtx_unlock(&hc_lock);
+		return 0;
+	}
+	darwin_say("ufs: mtk: HS-G%u/%u lanes failed (%d), restoring previous mode\n", gear, lanes, e);
+	hc_write(UFSHC_IS, IS_FATAL);
+	if (hc_wait_reg(UFSHC_UTRLDBR, 0xffffffffu, 0, 50000) &&
+	    hc_mtk_program_mode(&old) == 0 && hc_mtk_nop_out() == 0) {
+		darwin_say("ufs: mtk: rollback verified TXG%u/%uL RXG%u/%uL\n",
+		    old.gear_tx, old.lanes_tx, old.gear_rx, old.lanes_rx);
+		lck_mtx_unlock(&hc_lock);
+		return EAGAIN;
+	}
+	hc_mtk_mode_valid = false;
+	hc_dead = true;
+	darwin_say("ufs: mtk: rollback unverified; refusing all storage I/O\n");
+	lck_mtx_unlock(&hc_lock);
+	return EIO;
 }
 
 bool
@@ -2482,8 +3142,9 @@ ufshc_init_standalone(uint64_t phys_addr, uint32_t spi_irq)
 		(void)hc_mtk_nop_out();
 		(void)hc_mtk_fdevice_init();
 		(void)hc_mtk_read_dev_desc();
-		hc_mtk_gear_up();
-		(void)hc_mtk_nop_out();
+		if (!hc_mtk_gear_up()) {
+			return false;
+		}
 		hc_make_tur(&tur, 0, 0);
 		(void)hc_place(&hc_slots[0], &tur, 0);
 	}

@@ -296,6 +296,8 @@ out:
 	vnode_put(vp);
 }
 
+extern void darwin_ufs_data32_wait(void);
+
 void
 darwin_early_boot(void)
 {
@@ -309,6 +311,7 @@ darwin_early_boot(void)
 	if (enabled == 0) {
 		return;
 	}
+	darwin_ufs_data32_wait();
 	eb_tune_vnodes();
 	eb_diag.vnodes = desiredvnodes;
 	eb_init_clock();
@@ -379,7 +382,7 @@ darwin_early_boot(void)
 			eb_diag.var_ok = (err == 0);
 			strlcpy(eb_diag.var_dev, "ramfs", sizeof(eb_diag.var_dev));
 			printf("early-boot: /private/var (ramfs): %s (%d)\n", err == 0 ? "mounted" : "failed", err);
-		} else if (!have_var || (strcmp(var_dev, "none") != 0 && strcmp(var_dev, "0") != 0)) {
+		} else if (!have_var || (strcmp(var_dev, "none") != 0 && strcmp(var_dev, "0") != 0 && strcmp(var_dev, "1") != 0 && strcmp(var_dev, "format") != 0)) {
 			const char *target_dev = have_var ? var_dev : "ufs_darwin_var";
 			vnode_t dv = NULLVP;
 

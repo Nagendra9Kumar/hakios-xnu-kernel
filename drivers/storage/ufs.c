@@ -58,6 +58,7 @@
 #include <vm/memory_types.h>
 #include "kernel.h"
 #include "ufshc.h"
+#include "log.h"
 
 #include "board.h"             /* storage { }: the one partition a write may reach */
 
@@ -67,6 +68,8 @@
 #define BLOCK_MAX_PARTS    160
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* a whole logical unit, not a partition */
+#define BLOCK_PART_DATA32 16u                          /* live pinned Data extent mapping */
+#define BLOCK_PART_DATA_PROBE 8u                       /* verified test image; read-only */
 #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on raw UEFI Block I/O */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
@@ -193,6 +196,11 @@ static volatile bool ufs_asking;       /* a request is about to be raised, or ra
 static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
 static int ufs_bmajor = -1, ufs_cmajor = -1;
 static bool ufs_ready, ufs_dead, ufs_standalone_mode, ufs_root_rw;
+static bool ufs_data_readable;
+static int ufs_data_read(uint64_t offset, uint8_t *dst, uint64_t len);
+static bool ufs_data32_ready(void);
+static int ufs_data32_io(bool write, uint64_t offset, uint8_t *buf, uint64_t len);
+static int ufs_data32_flush(void);
 static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
 static uint64_t ufs_async, ufs_async_inline, ufs_queue_most;  /* requests that do not wait (ufs_workers) */
 static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
@@ -650,6 +658,13 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	int error;
 
+	if (part < ufs_parts && (ufs_parts_tbl[part].flags & BLOCK_PART_DATA32)) {
+		return ufs_data32_io(false, offset, dst, len);
+	}
+	if (part < ufs_parts && (ufs_parts_tbl[part].flags & BLOCK_PART_DATA_PROBE)) {
+		return ufs_data_read(offset, dst, len);
+	}
+
 	if (ufs_native_on && ufs_lun[part] != 0xff) {
 		error = ufs_read_native(part, offset, dst, len);
 		if (error == 0) {
@@ -988,6 +1003,9 @@ ufs_var_ioctl(u_long cmd, caddr_t data)
 static int
 ufs_part_block_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 {
+	if (part < ufs_parts && (ufs_parts_tbl[part].flags & BLOCK_PART_DATA32)) {
+		return ufs_data32_io(true, offset, (uint8_t *)(uintptr_t)src, len);
+	}
 	const struct ufs_part_desc *p = &ufs_parts_tbl[part];
 	uint64_t size = ufs_part_bytes(part);
 	uint8_t *bounce;
@@ -1038,6 +1056,10 @@ ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 		return 0;               /* the data volume: read and written */
 	}
 	if (!ufs_ready || part >= ufs_parts || (ufs_parts_tbl[part].flags & BLOCK_PART_UNIT)) {
+		return ENXIO;
+	}
+	if ((ufs_parts_tbl[part].flags & BLOCK_PART_DATA32) && !ufs_data32_ready()) return ENXIO;
+	if ((ufs_parts_tbl[part].flags & BLOCK_PART_DATA_PROBE) && !os_atomic_load(&ufs_data_readable, acquire)) {
 		return ENXIO;
 	}
 	if ((flags & FWRITE) && !ufs_parts_tbl[part].block_rw) {
@@ -1255,6 +1277,7 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 		return 0;
 	case DKIOCSYNCHRONIZE:
 	case DKIOCSYNCHRONIZECACHE:
+		if (ufs_parts_tbl[part].flags & BLOCK_PART_DATA32) return ufs_data32_flush();
 		if (!ufs_parts_tbl[part].block_rw || ufs_lun[part] == 0xff) {
 			return 0;
 		}
@@ -1336,6 +1359,24 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 	uint8_t *bounce;
 	int error = 0;
 	bool var = ufs_is_var(dev);
+	bool data32 = ufs_ready && part < ufs_parts && (ufs_parts_tbl[part].flags & BLOCK_PART_DATA32);
+
+	if (data32) {
+		uint64_t size = ufs_part_bytes(part);
+		if (!ufs_data32_ready() || uio_offset(uio) < 0 || (uint64_t)uio_offset(uio) % 4096 ||
+		    (uint64_t)uio_resid(uio) % 4096 || (uint64_t)uio_offset(uio) > size ||
+		    (uint64_t)uio_resid(uio) > size - (uint64_t)uio_offset(uio)) return EINVAL;
+		bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
+		if (!bounce) return ENOMEM;
+		while (!error && uio_resid(uio) > 0) {
+			uint32_t want = (uint32_t)MIN((uint64_t)uio_resid(uio), ufs_buffer_size);
+			uint64_t at = uio_offset(uio);
+			error = uiomove((caddr_t)bounce, want, uio);
+			if (!error) error = ufs_data32_io(true, at, bounce, want);
+		}
+		kfree_data(bounce, ufs_buffer_size);
+		return error ? error : ufs_data32_flush();
+	}
 
 	if (!var && (!ufs_ready || part >= ufs_parts || ufs_write_part < 0 || part != (uint32_t)ufs_write_part)) {
 		return EROFS;
@@ -1599,6 +1640,9 @@ ufs_entry(const char *name)
 	}
 	return BLOCK_MAX_PARTS;
 }
+
+#include "ufs_data_probe.h"
+#include "ufs_data32.h"
 
 /*
  * For the kernel's own drivers (the modem's file systems, drivers/modem/mpss.c): bytes [offset, offset + len)
@@ -2264,7 +2308,7 @@ ufs_publish_nodes(void)
 	for (uint32_t i = 0; i < ufs_parts; i++) {
 		char name[48];
 
-		if (ufs_parts_tbl[i].flags & BLOCK_PART_UNIT) {
+		if (ufs_parts_tbl[i].flags & (BLOCK_PART_UNIT | BLOCK_PART_DATA_PROBE | BLOCK_PART_DATA32)) {
 			continue;
 		}
 		snprintf(name, sizeof(name), "ufs_%s", ufs_parts_tbl[i].name);
@@ -2290,10 +2334,177 @@ ufs_publish_nodes(void)
 	return made;
 }
 
+/* A bounded, read-only test of the Darwin system slice before it is exposed
+ * to APFS. Use identical ranges to detect changed bytes after a gear switch.
+ * Time storage reads only; checksumming is outside the timed interval. */
+static int
+ufs_boot_benchmark(uint32_t part, const char *label, uint64_t *fingerprint)
+{
+	const uint32_t chunk = 1u << 20, sequential = 16, samples = 64;
+	uint64_t hash = 14695981039346656037ULL, seed = 0x84dc93d62d3a51b7ULL;
+	uint64_t seq_ns = 0, random_ns = 0, latency[64];
+	uint8_t *buf;
+	int e = 0;
+	if (part >= ufs_parts || ufs_part_bytes(part) < (128ULL << 20)) {
+		return ENOTSUP;
+	}
+	buf = kalloc_data(chunk, Z_WAITOK);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	for (uint32_t i = 0; i < sequential && e == 0; i++) {
+		uint64_t t = mach_absolute_time(), ns;
+		e = ufs_read_native(part, (32ULL << 20) + (uint64_t)i * chunk, buf, chunk);
+		absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
+		seq_ns += ns;
+		if (e == 0) {
+			hash = ufs_fnv(hash, buf, chunk);
+		}
+	}
+	for (uint32_t i = 0; i < samples && e == 0; i++) {
+		seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+		uint64_t offset = (64ULL << 20) + ((seed >> 32) % 16384) * 4096;
+		uint64_t t = mach_absolute_time(), ns;
+		e = ufs_read_native(part, offset, buf, 4096);
+		absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
+		random_ns += ns;
+		latency[i] = ns;
+		if (e == 0) {
+			hash = ufs_fnv(hash, buf, 4096);
+		}
+	}
+	kfree_data(buf, chunk);
+	if (e != 0) {
+		darwin_say("ufs: boot benchmark %s failed (%d)\n", label, e);
+		return e;
+	}
+	for (uint32_t i = 1; i < samples; i++) {
+		uint64_t v = latency[i];
+		uint32_t j = i;
+		while (j && latency[j - 1] > v) {
+			latency[j] = latency[j - 1];
+			j--;
+		}
+		latency[j] = v;
+	}
+	*fingerprint = hash;
+	darwin_say("ufs: boot benchmark %s: 16 MiB sequential %llu MB/s (%llu us), 64 random 4KiB mean=%llu us p95=%llu us fnv=%llx\n",
+	    label, seq_ns ? (uint64_t)chunk * sequential * 1000 / seq_ns : 0,
+	    seq_ns / 1000, random_ns / samples / 1000, latency[60] / 1000, hash);
+	return 0;
+}
+
+/* ufs_boot_bulk=N (with ufs_boot_bench=1): one N MiB read at the link mode that
+ * was verified last, so the queue stays as deep as the slot count allows for the
+ * whole transfer (the 16 MiB test above drains the queue at every 1 MiB call). */
+static int
+ufs_boot_bulk(uint32_t part, const char *label, uint32_t mb)
+{
+	const uint64_t offset = 256ULL << 20;
+	uint64_t len = (uint64_t)mb << 20, ns = 0, hash;
+	uint8_t *buf;
+	int e;
+
+	if (part >= ufs_parts || ufs_part_bytes(part) < offset + len) {
+		return ENOTSUP;
+	}
+	buf = kalloc_data((vm_size_t)len, Z_WAITOK);
+	if (buf == NULL) {
+		darwin_say("ufs: boot benchmark bulk %s: no memory for %u MiB\n", label, mb);
+		return ENOMEM;
+	}
+	{
+		uint64_t t = mach_absolute_time();
+
+		e = ufs_read_native(part, offset, buf, len);
+		absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
+	}
+	if (e != 0) {
+		darwin_say("ufs: boot benchmark bulk %s failed (%d)\n", label, e);
+	} else {
+		hash = ufs_fnv(14695981039346656037ULL, buf, len);
+		darwin_say("ufs: boot benchmark bulk %s: %u MiB sequential in one call %llu MB/s (%llu us) fnv=%llx\n",
+		    label, mb, ns ? len * 1000 / ns : 0, ns / 1000, hash);
+	}
+	kfree_data(buf, len);
+	return e;
+}
+
+static bool
+ufs_standalone_optimize(void)
+{
+	uint32_t lanes = 1, gear = 1, bench = 0, boost = 1, bulk = 0;
+	uint32_t part = ufs_entry("darwin");
+	uint64_t baseline = 0, actual = 0;
+	char label[32];
+	int e;
+
+	/* ufs_lanes=2: stage a dual-lane link before the storage is published
+	 * (1 is the default). A failed stage rolls back to the last mode that
+	 * was verified. */
+	PE_parse_boot_argn("ufs_lanes", &lanes, sizeof(lanes));
+	/* ufs_hs=N: the highest HS gear to try, 1 through 5 (0 keeps PWM mode). */
+	PE_parse_boot_argn("ufs_hs", &gear, sizeof(gear));
+	/* ufs_boot_bench=1: compare 16 MiB of sequential reads and 64 random
+	 * 4 KiB reads of the Darwin system slice at each link mode tried. */
+	PE_parse_boot_argn("ufs_boot_bench", &bench, sizeof(bench));
+	/* ufs_boot_bulk=N: after the staged tests, one N MiB read (16..1024) at the
+	 * verified mode with every slot kept busy. */
+	PE_parse_boot_argn("ufs_boot_bulk", &bulk, sizeof(bulk));
+	if (bulk > 1024) {
+		bulk = 1024;
+	}
+	/* ufs_boost=0: leave the clock parent and the vcore alone, and with
+	 * them every gear above the verified HS-G3. */
+	PE_parse_boot_argn("ufs_boost", &boost, sizeof(boost));
+	if (gear == 0 || (lanes != 2 && gear <= 3 && bench == 0)) {
+		return true;
+	}
+	gear = MIN(gear, 5u);
+	if (!boost) {
+		gear = MIN(gear, 3u);
+	}
+	lanes = lanes == 2 ? 2 : 1;
+	if (bench && ufs_boot_benchmark(part, "baseline", &baseline) != 0) {
+		return false;
+	}
+	if (lanes != 2) {
+		/* G4/G5 are staged only after verified dual-lane G3. */
+		return true;
+	}
+	uint32_t previous_gear = MIN(gear, 3u), previous_lanes = 1;
+	for (uint32_t stage = previous_gear; stage <= gear; stage++) {
+		e = ufshc_mtk_set_mode(stage, 2);
+		if (e == EAGAIN || e == ENOTSUP || e == EBUSY) {
+			break; /* original/previous verified link is intact */
+		}
+		if (e != 0) {
+			return false;
+		}
+		snprintf(label, sizeof(label), "HS-G%u/2L", stage);
+		if (bench && (ufs_boot_benchmark(part, label, &actual) != 0 || actual != baseline)) {
+			darwin_say("ufs: boot benchmark %s: data fingerprint mismatch or read error, reverting\n", label);
+			if (ufshc_mtk_set_mode(previous_gear, previous_lanes) != 0 ||
+			    ufs_boot_benchmark(part, "rollback", &actual) != 0 || actual != baseline) {
+				return false;
+			}
+			break;
+		}
+		previous_gear = stage;
+		previous_lanes = 2;
+	}
+	if (bench && bulk >= 16) {
+		snprintf(label, sizeof(label), "HS-G%u/%uL", previous_gear, previous_lanes);
+		(void)ufs_boot_bulk(part, label, bulk);
+	}
+	return true;
+}
+
 static bool
 ufs_init_standalone(uint64_t hc_pa, uint32_t hc_irq)
 {
 	uint32_t luns_mask = 0, lun_count = 0, made, write_ask = 0, root_rw = 0, check = 0;
+	bool super_slices = false;
 
 	if (!ufshc_init_standalone(hc_pa, hc_irq)) {
 		return false;
@@ -2338,10 +2549,31 @@ ufs_init_standalone(uint64_t hc_pa, uint32_t hc_irq)
 					    ufs_parts_tbl[sp].start_lba + off_sys, ufs_parts_tbl[sp].lun, 0);
 					(void)ufs_add_part("darwin_root", 4096U, len_root,
 					    ufs_parts_tbl[sp].start_lba + off_root, ufs_parts_tbl[sp].lun, 0);
+					super_slices = true;
 					printf("ufs: standalone: read-only super tail slices /dev/ufs_darwin (7680..12224 MiB) and /dev/ufs_darwin_root (12224..12288 MiB)\n");
 				}
 			}
 		}
+	}
+	if (!ufs_standalone_optimize()) {
+		darwin_say("ufs: standalone: link or read integrity unverified; refusing to publish storage\n");
+		return false;
+	}
+	/* Reserve an invisible read-only image device only for an explicitly
+	 * committed live probe. It is published after all validation succeeds. */
+	char data_probe_commit[65] = {0};
+	if (PE_parse_boot_arg_str("ufs_data_probe", data_probe_commit, sizeof(data_probe_commit)) &&
+	    strlen(data_probe_commit) == 64) {
+		(void)ufs_add_part("hakios_probe", 4096U, DATA_PROBE_BYTES / 4096U, 0, 0xff, BLOCK_PART_DATA_PROBE);
+	}
+	char data32_commit[65] = {0}, var_arg[16] = {0};
+	uint32_t data32_root_rw = 0, data32_ufs_write = 0;
+	PE_parse_boot_argn("root_rw", &data32_root_rw, sizeof(data32_root_rw));
+	PE_parse_boot_argn("ufs_write", &data32_ufs_write, sizeof(data32_ufs_write));
+	if (PE_parse_boot_arg_str("ufs_data32", data32_commit, sizeof(data32_commit)) && strlen(data32_commit) == 64 &&
+	    PE_parse_boot_arg_str("var_apfs", var_arg, sizeof(var_arg)) && !strcmp(var_arg, "1") &&
+	    !data32_root_rw && !data32_ufs_write && ufs_entry("darwin_var") >= ufs_parts) {
+		(void)ufs_add_part("darwin_var", 4096U, DATA32_BYTES / 4096U, 0, 0xff, BLOCK_PART_DATA32);
 	}
 	made = ufs_publish_nodes();
 	if (!ufs_ready) {
@@ -2360,6 +2592,13 @@ ufs_init_standalone(uint64_t hc_pa, uint32_t hc_irq)
 		uint32_t dr = ufs_entry("darwin_root");
 		uint32_t dw = ufs_entry("darwin");
 
+		/* These synthetic partitions live inside Android's super partition.
+		 * A genuine dedicated darwin_var partition remains eligible, but the
+		 * super slices must never acquire a write window. */
+		if (super_slices) {
+			dr = dw = BLOCK_MAX_PARTS;
+			darwin_say("ufs: standalone: synthetic super slices remain read-only\n");
+		}
 		if (dv == BLOCK_MAX_PARTS) {
 			dv = ufs_entry("darwin_data");
 		}

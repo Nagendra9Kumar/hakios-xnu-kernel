@@ -31,6 +31,8 @@ struct ufshc_lun_info {
 
 bool ufshc_probe(const struct ufshc_loader *loader, bool only);
 bool ufshc_init_standalone(uint64_t phys_addr, uint32_t spi_irq);
+/* Only before storage devices are published; EAGAIN means verified rollback. */
+int ufshc_mtk_set_mode(uint32_t gear, uint32_t lanes);
 bool ufshc_is_standalone(void);
 int ufshc_probe_lun(uint8_t lun, struct ufshc_lun_info *info);
 bool ufshc_available(void);
@@ -47,6 +49,11 @@ int ufshc_add_write_window(uint8_t lun, uint64_t first, uint64_t end);
 bool ufshc_can_write(void);
 int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
 int ufshc_flush(uint8_t lun);
+int ufshc_probe_write_block(uint8_t lun, uint64_t lba, const uint8_t *src);
+#define UFSHC_DATA_MAX_WINDOWS 8192u
+struct ufshc_write_range { uint64_t first, end; };
+int ufshc_install_data_windows(uint8_t lun, const struct ufshc_write_range *ranges, uint32_t count);
+void ufshc_revoke_data_windows(void);
 void ufshc_report(const char *when);
 
 #endif
