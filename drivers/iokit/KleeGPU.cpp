@@ -633,6 +633,19 @@ static uint32_t gKeptCount, gKeptMost;
 static uint64_t gKeptBytes, gKeptEver;
 extern "C" uint64_t mt6899_mali_kernel_bytes(void);     /* mali_mt6899.h */
 
+/* Any wait longer than 100 ms is logged: which wait, how long, and whether it finished in time. */
+static void
+gpuWaitReport(const char *what, uint64_t t0, uint32_t count, int64_t timeout_ns, bool ok)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	if (ns > 100ULL * NSEC_PER_MSEC) {
+		IOLog("HakiosGPU: %s waited %llu ms for %u point(s) (timeout %lld ns): %s\n",
+		    what, ns / NSEC_PER_MSEC, count, (long long)timeout_ns, ok ? "done" : "NOT done");
+	}
+}
+
 bool
 MiniIOSurfaceDrawn(MiniIOSurface *surface, uint64_t milliseconds)
 {
@@ -722,20 +735,33 @@ MiniIOSurfaceDrawn(MiniIOSurface *surface, uint64_t milliseconds)
 	}
 	ownerGroup = surface != NULL ? lookupSurfaceGroup(surface->sid) : -1;
 	n = ownerGroup >= 0 ? mt6899_mali_snapshot_group(ownerGroup, snap, 4) : mt6899_mali_snapshot(snap, 192);
+	unsigned polls = 0;
 	while (!(done = snapDone(snap, n)) && mach_absolute_time() < deadline) {
-		/* until the GPU's JOB interrupt (a submission done) or a millisecond, the lock dropped meanwhile */
+		/* Adaptive backoff (no IRQ wakeup yet): 50 us -> 100 us -> 250 us -> 1 ms */
+		uint32_t wait_us = (polls < 8u) ? 50u : ((polls < 24u) ? 100u : ((polls < 40u) ? 250u : 1000u));
+		polls++;
 		IOLockUnlock(gLock);
-		assert_wait_timeout((event_t)&mali_irq_event, THREAD_UNINT, 1000, NSEC_PER_USEC);
+		assert_wait_timeout((event_t)&mali_irq_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);
 		thread_block(THREAD_CONTINUE_NULL);
 		IOLockLock(gLock);
 	}
 	if (done && surface != NULL && surface->drawn != 0 && surface->drawn != surface->cpuSynced) {
 		mt6899_mali_flush();
+		surface->cpuSynced = surface->drawn;
 	}
 	IOLockUnlock(gLock);
 	gDrawnWaitAbs += mach_absolute_time() - t0;
 	gDrawnLate += !done;
-	if (++gDrawnWaits % 1200 == 0) {
+	{
+		uint64_t wns = 0;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &wns);
+		if (wns > 100ULL * NSEC_PER_MSEC) {
+			IOLog("HakiosGPU: drawn wait %llu ms (surface %d, done=%d, polls=%u, %u snapshots)\n",
+			    wns / NSEC_PER_MSEC, surface != NULL ? (int)surface->sid : -1, done ? 1 : 0, polls, n);
+		}
+	}
+	if (++gDrawnWaits == 120 || gDrawnWaits % 1200 == 0) {
 		uint64_t ns;
 
 		absolutetime_to_nanoseconds(gDrawnWaitAbs, &ns);
@@ -760,10 +786,11 @@ bool
 HakiosGPUUserClient::waitPoints(const uint32_t *handles, const uint64_t *points, uint32_t count, uint32_t flags,
     int64_t timeout, uint32_t *first)
 {
-	uint64_t deadline;
+	uint64_t deadline, t0 = mach_absolute_time();
 
 	clock_interval_to_deadline((uint32_t)MIN(timeout > 0 ? timeout / 1000 : 0, 10 * 1000 * 1000), kMicrosecondScale,
 	    &deadline);
+	unsigned polls = 0;
 	for (;;) {
 		uint32_t reached = 0;
 		bool all = true;
@@ -782,17 +809,21 @@ HakiosGPUUserClient::waitPoints(const uint32_t *handles, const uint64_t *points,
 		}
 		if ((flags & WAIT_ALL) ? all : reached > 0) {
 			mt6899_mali_flush();
+			gpuWaitReport("waitPoints", t0, count, timeout, true);
 			return true;
 		}
 		if (mach_absolute_time() >= deadline) {
 			if (timeout > 0) {
 				mt6899_mali_debug();     /* where the queues stand, for the log */
 			}
+			gpuWaitReport("waitPoints", t0, count, timeout, false);
 			return false;
 		}
-		/* until the GPU's JOB interrupt (a submission counted done: mali_mt6899.h's mali_irq) or a millisecond */
+		/* Adaptive backoff (no IRQ wakeup yet): 50 us -> 100 us -> 250 us -> 1 ms */
+		uint32_t wait_us = (polls < 8u) ? 50u : ((polls < 24u) ? 100u : ((polls < 40u) ? 250u : 1000u));
+		polls++;
 		IOLockUnlock(gLock);
-		assert_wait_timeout((event_t)&mali_irq_event, THREAD_UNINT, 1000, NSEC_PER_USEC);
+		assert_wait_timeout((event_t)&mali_irq_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);
 		thread_block(THREAD_CONTINUE_NULL);
 		IOLockLock(gLock);
 	}

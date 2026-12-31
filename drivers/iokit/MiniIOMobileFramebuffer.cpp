@@ -2545,8 +2545,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fStatFlips = fStatFlipsOver = fStatUnderruns = fStatScanned = fStatFlushLate = 0;
 		}
 		if (surfaces[0] != NULL) {
-			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
-			    surfaces[0]->sid, surfaces[0]->drawn);
+			uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0, nz = 0, na = 0, total = 0;
+			const uint8_t *base = surfaces[0]->pixels();
+			uint32_t w = surfaces[0]->info.width, h = surfaces[0]->info.height, bpr = surfaces[0]->info.bytesPerRow;
+			if (base != NULL && w > 0 && h > 0 && bpr >= 4) {
+				p0 = *(const uint32_t *)(base + 0);
+				p1 = *(const uint32_t *)(base + (h / 2) * bpr + (w / 2) * 4);
+				p2 = *(const uint32_t *)(base + (h / 4) * bpr + (w / 4) * 4);
+				p3 = *(const uint32_t *)(base + (h * 3 / 4) * bpr + (w * 3 / 4) * 4);
+				for (uint32_t y = 0; y < h; y += h / 16 + 1) {
+					const uint32_t *row = (const uint32_t *)(base + y * bpr);
+					for (uint32_t x = 0; x < w; x += w / 16 + 1) {
+						uint32_t v = row[x];
+						total++;
+						if ((v & 0x00ffffffu) != 0) nz++;
+						if ((v & 0xff000000u) != 0) na++;
+					}
+				}
+			}
+			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (px %08x %08x %08x %08x rgb!=0:%u/%u a!=0:%u/%u)\n",
+			    surfaces[0]->sid, surfaces[0]->drawn, p0, p1, p2, p3, nz, total, na, total);
 		}
 		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
 		/*

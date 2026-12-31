@@ -1337,7 +1337,16 @@ IOSurfaceRootUserClient::trapLock(void * p1, void * p2, void * p3, void * p4, vo
 IOReturn
 IOSurfaceRootUserClient::trapUnlock(void * p1, void * p2, void * p3, void * p4, void * p5, void * p6)
 {
-	return lockCommon((uint32_t) (uintptr_t) p1, (uint32_t) (uintptr_t) p2, (user_addr_t) (uintptr_t) p3, false);
+	const uint32_t sid = (uint32_t) (uintptr_t) p1, options = (uint32_t) (uintptr_t) p2;
+
+	if (!(options & kSurfaceLockReadOnly)) {
+		MiniIOSurface * s = MiniIOSurfaceCopy(sid);
+		if (s != NULL) {
+			MiniIOSurfaceFlushCache(s);
+			MiniIOSurfaceDrop(s);
+		}
+	}
+	return lockCommon(sid, options, (user_addr_t) (uintptr_t) p3, false);
 }
 
 /*

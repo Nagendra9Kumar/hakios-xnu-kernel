@@ -139,6 +139,14 @@ surfaceMemoryWriteBack(const void * from, vm_size_t bytes)
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
+void
+MiniIOSurfaceFlushCache(MiniIOSurface * surface)
+{
+	if (surface != NULL && surface->kpixels != NULL && surface->info.allocSize != 0) {
+		surfaceMemoryWriteBack(surface->kpixels, (vm_size_t) surface->info.allocSize);
+	}
+}
+
 /* (what it costs, for sysctl kern.darwin.gpu_memory: locks that found the GPU's drawing newer than the cache, those of
  * them that had to wait for the GPU, and the time they waited) */
 uint64_t gSurfaceLockSyncs, gSurfaceLockWaits, gSurfaceLockWaited;

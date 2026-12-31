@@ -4427,7 +4427,11 @@ cacheLoad(uint64_t key, mali_kernel_binary *vs, mali_kernel_binary *fs)
     }
     close(fd);
     (ok ? cache_hits : cache_bad)++;
-    if (ok && seeded) cache_seeded++;
+    if (ok && seeded) {
+        cache_seeded++;
+        fprintf(stderr, "hakios-metal: program %016llx from the image's seed (%u + %u bytes)\n",
+            (unsigned long long)key, vs->size, fs->size);
+    }
     cacheSay();
     if (!ok) {
         free(vs->code);
@@ -4436,6 +4440,57 @@ cacheLoad(uint64_t key, mali_kernel_binary *vs, mali_kernel_binary *fs)
         memset(fs, 0, sizeof(*fs));
     }
     return ok;
+}
+
+// metal_cachedump=1: a program compiled and cached is written to the console as base64
+// (<<<PROGDUMP name=KEY.prog size=N crc=C>>> ... <<<PROGDUMP_END>>>) so the image's seed cache can be
+// built from a boot's log (tools/decode_progdumps.py). Every size: the first seed took only the two
+// programs over 100 KB, and all the others were compiled again at every boot.
+void
+dumpProgIfAsked(uint64_t key, const std::string &path)
+{
+    static const bool dump = bootArg("metal_cachedump=1");
+    if (!dump) return;
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    std::vector<uint8_t> buf;
+    uint8_t tmp[4096];
+    ssize_t r;
+    while ((r = read(fd, tmp, sizeof(tmp))) > 0) buf.insert(buf.end(), tmp, tmp + r);
+    close(fd);
+    if (buf.empty()) return;
+    uint32_t crc = 0xffffffffu;
+    for (uint8_t b : buf) {
+        crc ^= b;
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    crc ^= 0xffffffffu;
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    fprintf(stderr, "<<<PROGDUMP name=%016llx.prog size=%zu crc=%08x>>>\n",
+        (unsigned long long)key, buf.size(), crc);
+    char line[128];
+    size_t col = 0, lines = 0;
+    for (size_t i = 0; i < buf.size(); i += 3) {
+        uint32_t v = (uint32_t)buf[i] << 16;
+        if (i + 1 < buf.size()) v |= (uint32_t)buf[i + 1] << 8;
+        if (i + 2 < buf.size()) v |= (uint32_t)buf[i + 2];
+        line[col++] = b64[(v >> 18) & 63];
+        line[col++] = b64[(v >> 12) & 63];
+        line[col++] = (i + 1 < buf.size()) ? b64[(v >> 6) & 63] : '=';
+        line[col++] = (i + 2 < buf.size()) ? b64[v & 63] : '=';
+        if (col >= 120) {
+            line[col] = '\0';
+            fprintf(stderr, "%s\n", line);
+            col = 0;
+            if ((++lines & 63u) == 0) usleep(2000);
+        }
+    }
+    if (col > 0) {
+        line[col] = '\0';
+        fprintf(stderr, "%s\n", line);
+    }
+    fprintf(stderr, "<<<PROGDUMP_END>>>\n");
+    fflush(stderr);
 }
 
 void
@@ -4455,6 +4510,10 @@ cacheStore(uint64_t key, const mali_kernel_binary &vs, const mali_kernel_binary 
     if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
         unlink(tmp.c_str());
         cache_unwritten++;
+    } else {
+        fprintf(stderr, "hakios-metal: program %016llx compiled (%u + %u bytes)\n",
+            (unsigned long long)key, vs.size, fs.size);
+        dumpProgIfAsked(key, path);
     }
 }
 }  // namespace

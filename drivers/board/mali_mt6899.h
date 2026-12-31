@@ -128,7 +128,13 @@ extern void klee_gpu_start(void);
 #define M_GROUP_CONTROL_0       0x1000u
 #define M_GLB_DB_REQ            0x08u
 #define M_GLB_DB_ACK            0x08u
+#define M_GLB_PROGRESS_TIMER    0x10u   /* (lynx GLB_PROGRESS_TIMER) */
+#define M_GLB_PWROFF_TIMER      0x14u   /* (lynx GLB_PWROFF_TIMER) */
+#define M_GLB_ALLOC_EN_LO       0x18u   /* (lynx GLB_ALLOC_EN_LO) */
+#define M_GLB_ALLOC_EN_HI       0x1cu   /* (lynx GLB_ALLOC_EN_HI) */
+#define M_GLB_REQ_CFG_PROGRESS_TIMER (1u << 1)
 #define M_GLB_REQ_CFG_ALLOC_EN  (1u << 2)
+#define M_GLB_REQ_CFG_PWROFF_TIMER (1u << 3)
 #define M_GLB_REQ_PING          (1u << 8)
 #define M_GROUP_INPUT_VA        0x04u
 #define M_GROUP_OUTPUT_VA       0x08u
@@ -211,6 +217,7 @@ static uint64_t *ml_table_pool_va;
 static vm_size_t ml_table_left;
 static uint64_t *ml_table_free;
 static bool ml_kept;
+static bool ml_hctl;                    /* mali_hctl=1: the host powers the shader cores on and keeps them on */
 static uint64_t ml_flush_stamp;
 static uint64_t ml_gpu_bytes;
 static uint32_t ml_shader_present, ml_tiler_present;
@@ -288,6 +295,16 @@ ml_say(const char *fmt, ...)
 			g_mali_log[g_mali_log_len] = '\0';
 		}
 	}
+}
+
+/* Milliseconds since boot, for the submit/done timeline in the log. */
+static uint64_t
+ml_now_ms(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000ULL;
 }
 
 static inline uint32_t ml_rd(uint32_t off) { return *(volatile uint32_t *)(ml_regs + off); }
@@ -502,6 +519,9 @@ ml_kaddr(uint64_t va)
 	return NULL;
 }
 
+/* waits for the output word's bits under mask to equal the input word's: the firmware has done what was asked.
+ * 1 ms polling, as lynx's acked() (and panthor's firmware ack wait): the global requests are given 100 ms
+ * (lynx global_setup), the group/stream handshakes 200 ms (lynx group_start). */
 static bool
 ml_acked(volatile uint32_t *in, volatile uint32_t *out, uint32_t mask, unsigned max_ms)
 {
@@ -754,19 +774,23 @@ ml_slot_start(unsigned s, unsigned g)
 	uint64_t shaders = ml_shader_present;
 	unsigned compute = 0;
 
-	/* Ensure MT6899 shader cores & tiler hardware are powered on before starting CSG. */
-	ml_wr(M_SHADER_PWRON_LO, ml_shader_present);
-	ml_wr(M_TILER_PWRON_LO, ml_tiler_present ? ml_tiler_present : 1u);
-	unsigned pw = 0;
-	for (; pw < 50; pw++) {
-		if ((ml_rd(M_SHADER_READY_LO) & ml_shader_present) == ml_shader_present &&
-		    (ml_rd(M_TILER_READY_LO) & 1u) != 0) {
-			break;
+	/* Only mali_hctl=1 (the old way, lynx's hctl path): the host powers the shader cores & tiler on.
+	 * Otherwise the firmware owns their power (CFG_PWROFF_TIMER, 10 ms idle by default, lynx global_setup):
+	 * it turns them on for work and off after the idle time, and the host must not write PWRON itself. */
+	if (ml_hctl) {
+		ml_wr(M_SHADER_PWRON_LO, ml_shader_present);
+		ml_wr(M_TILER_PWRON_LO, ml_tiler_present ? ml_tiler_present : 1u);
+		unsigned pw = 0;
+		for (; pw < 50; pw++) {
+			if ((ml_rd(M_SHADER_READY_LO) & ml_shader_present) == ml_shader_present &&
+			    (ml_rd(M_TILER_READY_LO) & 1u) != 0) {
+				break;
+			}
+			delay_for_interval(1, NSEC_PER_MSEC);
 		}
-		delay_for_interval(1, NSEC_PER_MSEC);
+		ml_say("mali: pwr %ums L2=%#x SH=%#x TL=%#x\n",
+		    pw, ml_rd(M_L2_READY_LO), ml_rd(M_SHADER_READY_LO), ml_rd(M_TILER_READY_LO));
 	}
-	ml_say("mali: pwr %ums L2=%#x SH=%#x TL=%#x\n",
-	    pw, ml_rd(M_L2_READY_LO), ml_rd(M_SHADER_READY_LO), ml_rd(M_TILER_READY_LO));
 
 	ml_group_blocks(s, &gin, &gout, &gc);
 	if (gin == NULL || gout == NULL || grp->queues > gc[M_GROUP_STREAM_NUM / 4u]) return false;
@@ -1034,6 +1058,34 @@ ml_group_restart(unsigned g)
 	ml_say("mali: group %u restarted (#%u)\n", g, grp->restarts);
 }
 
+/*
+ * What the page tables of `root' say about the faulting page: mapped or not (mapped but faulting points
+ * at a stale TLB or the wrong AS; unmapped points at the client), and the nearest mapped pages either
+ * side of it in its 2 MiB block, to name the allocation that was overrun.
+ */
+static void
+ml_fault_window(uint64_t *root, uint64_t va, bool *mapped, uint64_t *below, uint64_t *above)
+{
+	uint64_t page = va & ~(uint64_t)(M_GPU_PAGE - 1), first, *tbl = root;
+
+	*mapped = false;
+	*below = 0;
+	*above = 0;
+	if (tbl == NULL) return;
+	for (int level = 0; level < 3; level++) {
+		uint64_t ent = tbl[(page >> (39 - 9 * level)) & 511];
+		if ((ent & 3ULL) == 0) return;
+		tbl = (uint64_t *)phystokv(ent & M_PTE_ADDR);
+	}
+	first = page & ~0x1fffffULL;
+	for (uint64_t p = first; p < first + 0x200000ULL; p += M_GPU_PAGE) {
+		if (!(tbl[(p >> 12) & 511] & M_PTE_VALID)) continue;
+		if (p == page) *mapped = true;
+		else if (p < page) *below = p;
+		else if (*above == 0) *above = p;
+	}
+}
+
 static void
 ml_mmu_faults(void)
 {
@@ -1044,8 +1096,16 @@ ml_mmu_faults(void)
 		unsigned vm = ml_as_vm[as];
 		if (vm == 0 || !ml_vms[vm].used || !(raw & bits)) continue;
 		uint32_t base = M_AS0 + as * 0x40u;
+		uint64_t far = ml_rd64(base + M_AS_FAULTADDRESS);
+		bool mapped = false;
+		uint64_t below = 0, above = 0;
+
 		ml_say("mali: AS%u (vm=%u) page fault %#x @ %#llx\n",
-		    as, vm, ml_rd(base + M_AS_FAULTSTATUS), (unsigned long long)ml_rd64(base + M_AS_FAULTADDRESS));
+		    as, vm, ml_rd(base + M_AS_FAULTSTATUS), (unsigned long long)far);
+		ml_fault_window(ml_vms[vm].root, far, &mapped, &below, &above);
+		ml_say("mali: AS%u fault page %s (mapped below=%#llx above=%#llx)\n",
+		    as, mapped ? "is MAPPED: stale TLB or wrong AS" : "is not mapped: access past an allocation",
+		    (unsigned long long)below, (unsigned long long)above);
 		ml_wr(M_MMU_INT_CLEAR, bits);
 		ml_as_off(as);
 		bool any = false;
@@ -1165,6 +1225,7 @@ uint64_t mt6899_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t siz
 	mq->insert += len;
 	*(volatile uint64_t *)mq->user_in = mq->insert;
 	ml_to_gpu(mq->user_in, 16);
+	/* Required on MT6899 Mali-G720 for cross-group CALL/SYNC_ADD64 L2 visibility (boot36 proved g1 lags without it). */
 	ml_flush_gpu();
 	volatile uint32_t *gin, *gout;
 	uint32_t *gc;
@@ -1186,6 +1247,9 @@ uint64_t mt6899_mali_submit(int g, unsigned int q, uint64_t stream, uint32_t siz
 	ml_to_gpu(ml_glb_in, 64);
 	ml_ring_db(0);
 	ml_ring_db(1u + s);
+	ml_say("mali: t=%llums submit g%u q%u seq=%llu stream=%#llx size=%u\n",
+	    (unsigned long long)ml_now_ms(), g, q, (unsigned long long)mq->submitted,
+	    (unsigned long long)stream, size);
 	return mq->submitted;
 }
 
@@ -1204,13 +1268,25 @@ uint64_t mt6899_mali_reached(int g, unsigned int q)
 	struct ml_queue *mq = &ml_groups[g].q[q];
 	if (ml_groups[g].slot < 0) {
 		ml_from_gpu(mq->seqno, 8);
+		if (*mq->seqno != mq->seen) {
+			ml_say("mali: t=%llums done g%u q%u seq=%llu/%llu (no slot)\n",
+			    (unsigned long long)ml_now_ms(), g, q,
+			    (unsigned long long)*mq->seqno, (unsigned long long)mq->submitted);
+		}
 		mq->seen = *mq->seqno;
 		return mq->seen;
 	}
+	/* The GPU's seqno write sits in its L2/LSC until flushed: read it only after a clean, as the lynx
+	 * reference does (lynx_mali_reached: flush_gpu(); mmu_faults(); tiler_oom(); from_gpu(seqno)). */
 	ml_flush_gpu();
 	ml_mmu_faults();
 	ml_tiler_oom();
 	ml_from_gpu(mq->seqno, 8);
+	if (*mq->seqno != mq->seen) {
+		ml_say("mali: t=%llums done g%u q%u seq=%llu/%llu\n",
+		    (unsigned long long)ml_now_ms(), g, q,
+		    (unsigned long long)*mq->seqno, (unsigned long long)mq->submitted);
+	}
 	mq->seen = *mq->seqno;
 	return mq->seen;
 }
@@ -1305,31 +1381,107 @@ void mt6899_mali_info(uint32_t *regs, uint32_t *csif)
 
 /* ---- MT6899 GPUEB IPI power-on + CSF v3.6 boot ---- */
 
+static vm_offset_t ml_gpueb_gpr_va, ml_gpueb_mctl_va, ml_gpueb_mmem_va;
+static uint32_t ml_gpueb_magic;
+
+static bool
+ml_gpueb_init_maps(void)
+{
+	if (ml_gpueb_gpr_va == 0) ml_gpueb_gpr_va = ml_io_map((vm_offset_t)GPUEB_GPR_PHYS, 0x64);
+	if (ml_gpueb_mctl_va == 0) ml_gpueb_mctl_va = ml_io_map((vm_offset_t)GPUEB_MBOX_CTL_PHYS, 0x80);
+	if (ml_gpueb_mmem_va == 0) ml_gpueb_mmem_va = ml_io_map((vm_offset_t)GPUEB_MBOX_MEM_PHYS, 0x280);
+	if (ml_gpueb_gpr_va == 0 || ml_gpueb_mctl_va == 0 || ml_gpueb_mmem_va == 0) return false;
+	if (ml_gpueb_magic == 0) ml_gpueb_magic = *(volatile uint32_t *)(ml_gpueb_gpr_va + 13u * 4u);
+	return ml_gpueb_magic != 0;
+}
+
+static bool
+ml_gpueb_ipi(uint32_t cmd, uint32_t target, uint32_t val, uint32_t *out_val, unsigned *wait_ms_out)
+{
+	if (!ml_gpueb_init_maps()) return false;
+	volatile uint32_t *tx = (volatile uint32_t *)(ml_gpueb_mmem_va + 4u * 4u);
+	volatile uint32_t *rx = (volatile uint32_t *)(ml_gpueb_mmem_va + 58u * 4u);
+	tx[0] = ml_gpueb_magic; tx[1] = cmd; tx[2] = target; tx[3] = 0;
+	tx[4] = val;            tx[5] = 0;   tx[6] = 0;      tx[7] = 0;
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile uint32_t *)(ml_gpueb_mctl_va + 0x04) = (1u << 1);
+	__asm__ volatile("dsb sy" ::: "memory");
+	uint32_t rbit = 0, w;
+	for (w = 0; w < 50; w++) {
+		rbit = *(volatile uint32_t *)(ml_gpueb_mctl_va + 0x78);
+		if (rbit & (1u << 1)) break;
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	if (!(rbit & (1u << 1))) {
+		for (; w < 500; w++) {
+			rbit = *(volatile uint32_t *)(ml_gpueb_mctl_va + 0x78);
+			if (rbit & (1u << 1)) break;
+			delay_for_interval(1, NSEC_PER_MSEC);
+		}
+	}
+	if (wait_ms_out != NULL) *wait_ms_out = w;
+	if (!(rbit & (1u << 1))) return false;
+	if (out_val != NULL) *out_val = (cmd == 6u) ? rx[0] : rx[4];
+	*(volatile uint32_t *)(ml_gpueb_mctl_va + 0x74) = (1u << 1);
+	return true;
+}
+
 static bool
 ml_gpueb_power_on(void)
 {
-	vm_offset_t gpr_va = ml_io_map((vm_offset_t)GPUEB_GPR_PHYS, 0x64);
-	vm_offset_t mctl = ml_io_map((vm_offset_t)GPUEB_MBOX_CTL_PHYS, 0x80);
-	vm_offset_t mmem = ml_io_map((vm_offset_t)GPUEB_MBOX_MEM_PHYS, 0x280);
-	if (gpr_va == 0 || mctl == 0 || mmem == 0) return false;
-	uint32_t magic = *(volatile uint32_t *)(gpr_va + 13u * 4u);
-	if (magic == 0) { ml_say("mali: mt6899: gpueb magic=0!\n"); return false; }
-	volatile uint32_t *tx = (volatile uint32_t *)(mmem + 4u * 4u);
-	volatile uint32_t *rx = (volatile uint32_t *)(mmem + 58u * 4u);
-	tx[0] = magic; tx[1] = 6u; tx[2] = 0; tx[3] = 0;
-	tx[4] = 1u;    tx[5] = 0;  tx[6] = 0; tx[7] = 0;
-	__asm__ volatile("dsb sy" ::: "memory");
-	*(volatile uint32_t *)(mctl + 0x04) = (1u << 1);
-	__asm__ volatile("dsb sy" ::: "memory");
-	uint32_t rbit = 0, w;
-	for (w = 0; w < 500; w++) {
-		rbit = *(volatile uint32_t *)(mctl + 0x78);
-		if (rbit & (1u << 1)) break;
-		delay_for_interval(1, NSEC_PER_MSEC);
+	uint32_t rval = 0;
+	unsigned w = 0;
+	if (!ml_gpueb_init_maps()) { ml_say("mali: mt6899: gpueb map/magic=0!\n"); return false; }
+	/* CMD_POWER_CONTROL = 6, power_state = 1 (GPU_PWR_ON) */
+	bool ok = ml_gpueb_ipi(6u, 0u, 1u, &rval, &w);
+	ml_say("mali: mt6899: gpueb pwr_on ok=%d steps=%u rx4=%#x\n", ok ? 1 : 0, w, rval);
+	return ok && rval == 0;
+}
+
+static void
+ml_gpueb_dvfs_probe_and_commit(void)
+{
+	static const uint32_t sample_idx[5] = { 0u, 10u, 20u, 30u, 40u };
+	uint32_t f[5] = { 0 };
+	uint32_t opp_ask = 0;
+	uint32_t has_opp = PE_parse_boot_argn("mali_opp", &opp_ask, sizeof(opp_ask));
+	/* CMD_GET_FREQ_BY_IDX = 1, TARGET_GPU = 1 (verified gpufreq_ipi.h:25, gpufreq_v2.h:118) */
+	for (unsigned i = 0; i < 5u; i++) {
+		(void)ml_gpueb_ipi(1u, 1u, sample_idx[i], &f[i], NULL);
 	}
-	ml_say("mali: mt6899: gpueb pwr_on %ums recv=%#x rx=%#x\n", w, rbit, rx[0]);
-	if (rbit & (1u << 1)) { *(volatile uint32_t *)(mctl + 0x74) = (1u << 1); return rx[0] == 0; }
-	return false;
+	ml_say("mali: mt6899: gpufreq opp[0/10/20/30/40] = %u/%u/%u/%u/%u kHz\n",
+	    f[0], f[1], f[2], f[3], f[4]);
+	/* Nothing else drives GPUFREQ in this kernel (no mtk gpufreq driver), so without a commit the GPU
+	 * stays at the OPP the bootloader left it on -- typically the bottom one (468 MHz). Commit the top
+	 * OPP (index 0, the highest frequency in the table) by default; boot-arg mali_opp=N (0..64) picks
+	 * another (e.g. mali_opp=10 = 1248 MHz if the phone runs hot). */
+	bool asked = has_opp && opp_ask <= 64u;
+	if (!asked) {
+		opp_ask = 0;
+	}
+	uint32_t rv = 0, freq_khz = 0;
+	unsigned w = 0;
+	(void)ml_gpueb_ipi(1u, 1u, opp_ask, &freq_khz, NULL);
+	/* CMD_COMMIT = 8, TARGET_GPU = 1 (verified gpufreq_ipi.h:32, gpufreq_v2.c:883-885) */
+	bool ok = ml_gpueb_ipi(8u, 1u, opp_ask, &rv, &w);
+	ml_say("mali: mt6899: gpufreq COMMIT opp=%u (%u kHz) ok=%d steps=%u rv=%d%s\n",
+	    opp_ask, freq_khz, ok ? 1 : 0, w, (int32_t)rv, asked ? "" : " (default: top)");
+}
+
+/* One global request (lynx global_setup): toggle bit against GLB_ACK, doorbell 0, wait for the firmware's ack. */
+static bool
+ml_glb_req(uint32_t bit, unsigned max_ms, const char *what)
+{
+	ml_from_gpu(ml_glb_out, 64);
+	ml_glb_in[0] = (ml_glb_in[0] & ~bit) | ((ml_glb_out[0] ^ bit) & bit);
+	ml_to_gpu(ml_glb_in, 64);
+	ml_ring_db(0);
+	if (!ml_acked(&ml_glb_in[0], &ml_glb_out[0], bit, max_ms)) {
+		ml_say("mali: GLB %s NOT ACKED in %u ms (REQ %#x ACK %#x)\n",
+		    what, max_ms, ml_glb_in[0], ml_glb_out[0]);
+		return false;
+	}
+	return true;
 }
 
 static void
@@ -1346,6 +1498,7 @@ darwin_mali_mt6899_init(void)
 		ml_say("mali: GPUEB power-on failed\n");
 		return;
 	}
+	ml_gpueb_dvfs_probe_and_commit();
 	uint32_t gpu_id = ml_rd(M_GPU_ID), mmuf = ml_rd(M_MMU_FEATURES);
 	ml_shader_present = ml_rd(M_SHADER_PRESENT_LO);
 	ml_tiler_present = ml_rd(M_TILER_PRESENT_LO);
@@ -1451,18 +1604,76 @@ darwin_mali_mt6899_init(void)
 	if (ml_glb_in == NULL || ml_glb_out == NULL) { ml_say("mali: GLB pointers invalid!\n"); return; }
 
 	ml_wr(M_JOB_INT_CLEAR, M_JOB_INT_GLOBAL_IF);
-	uint32_t ack0 = ml_glb_out[0], req = ml_glb_in[0];
-	ml_glb_in[6] = ml_shader_present;
-	ml_glb_in[7] = 0;
-	ml_glb_in[1] = M_GLB_REQ_PING | M_GLB_REQ_CFG_ALLOC_EN;
-	ml_glb_in[0] = ((ack0 ^ (M_GLB_REQ_PING | M_GLB_REQ_CFG_ALLOC_EN)) & (M_GLB_REQ_PING | M_GLB_REQ_CFG_ALLOC_EN)) |
-	    (req & ~(M_GLB_REQ_PING | M_GLB_REQ_CFG_ALLOC_EN));
-	ml_to_gpu(ml_glb_in, 64);
-	ml_ring_db(0);
-	bool ping_ok = ml_acked(&ml_glb_in[0], &ml_glb_out[0], M_GLB_REQ_PING, 200);
-	ml_say("mali: GLB_PING %s groups=%u mcu_pool=%#x\n",
-	    ping_ok ? "OK" : "TIMEOUT", ml_glb_ctl[M_GLB_GROUP_NUM_W], ml_mcu_base);
-	if (!ping_ok) return;
+	ml_from_gpu(ml_glb_out, 64);
+	ml_from_gpu(ml_glb_in, 64);
+
+	/* The global setup, step by step as lynx's global_setup(): each request a bit toggled against GLB_ACK
+	 * and doorbell 0, 100 ms to answer. (One combined PING|CFG_ALLOC_EN request left the firmware without
+	 * the progress timer -- its watchdog for work that stops moving -- and with the shader cores' power
+	 * left to the host.) */
+	if (!ml_glb_req(M_GLB_REQ_PING, 100, "PING")) {
+		return;
+	}
+	ml_say("mali: GLB_PING OK groups=%u mcu_pool=%#x\n",
+	    ml_glb_ctl[M_GLB_GROUP_NUM_W], ml_mcu_base);
+
+	/* the shader cores this GPU has, told to the firmware */
+	ml_glb_in[M_GLB_ALLOC_EN_LO / 4u] = ml_shader_present;
+	ml_glb_in[M_GLB_ALLOC_EN_HI / 4u] = 0;
+	if (!ml_glb_req(M_GLB_REQ_CFG_ALLOC_EN, 100, "CFG_ALLOC_EN")) {
+		return;
+	}
+	ml_say("mali: GLB_ALLOC_EN OK shader cores %#x allowed\n", ml_shader_present);
+
+	/* the progress timer: 2.5e9 cycles in units of 1024 (Google's set_timeout_global / lynx) */
+	ml_glb_in[M_GLB_PROGRESS_TIMER / 4u] = (uint32_t)(2500000000ULL / 1024);
+	if (!ml_glb_req(M_GLB_REQ_CFG_PROGRESS_TIMER, 100, "CFG_PROGRESS_TIMER")) {
+		return;
+	}
+
+	/* the shader cores' power: left to the firmware (off after mali_pwroff_us idle, default 10 ms -- panthor's
+	 * PWROFF_HYSTERESIS_US, lynx's default), or mali_hctl=1: the host powers them once and they stay on. */
+	{
+		uint32_t hctl = 0, pwroff_us = 10000;
+
+		(void)PE_parse_boot_argn("mali_hctl", &hctl, sizeof(hctl));
+		(void)PE_parse_boot_argn("mali_pwroff_us", &pwroff_us, sizeof(pwroff_us));
+		ml_hctl = hctl != 0;
+		if (!ml_hctl) {
+			/* in units of 1024 system timestamp ticks (24.576 MHz), source "timestamp" (bit 31 0):
+			 * panthor's panthor_fw_conv_timeout = timeout * rate / (1e6 << 10) */
+			uint64_t ticks = ((uint64_t)pwroff_us * 24576 / 1000 + 1023) >> 10;
+
+			ml_glb_in[M_GLB_PWROFF_TIMER / 4u] =
+			    (uint32_t)(ticks > 0x7fffffffULL ? 0x7fffffffULL : ticks ? ticks : 1);
+			if (!ml_glb_req(M_GLB_REQ_CFG_PWROFF_TIMER, 100, "CFG_PWROFF_TIMER")) {
+				return;
+			}
+			ml_say("mali: shader cores left to the firmware: off after %u us idle (ticks %u)\n",
+			    pwroff_us, ml_glb_in[M_GLB_PWROFF_TIMER / 4u]);
+		} else {
+			ml_glb_in[M_GLB_PWROFF_TIMER / 4u] = 0;
+			if (!ml_glb_req(M_GLB_REQ_CFG_PWROFF_TIMER, 100, "CFG_PWROFF_TIMER(0)")) {
+				return;
+			}
+			ml_wr(M_TILER_PWRON_LO, ml_tiler_present ? ml_tiler_present : 1u);
+			ml_wr(M_SHADER_PWRON_LO, ml_shader_present);
+			if (!ml_wait_for(M_SHADER_READY_LO, ml_shader_present, ml_shader_present, 100000)) {
+				ml_say("mali: shader cores not ready in 100 ms: ready %#x present %#x\n",
+				    ml_rd(M_SHADER_READY_LO), ml_shader_present);
+				return;
+			}
+			/* the stable core mask, told to the firmware now that the cores are on (lynx / KBASE_MCU_HCTL_SHADERS_PEND_ON) */
+			ml_glb_in[M_GLB_ALLOC_EN_LO / 4u] = ml_rd(M_SHADER_READY_LO);
+			ml_glb_in[M_GLB_ALLOC_EN_HI / 4u] = 0;
+			if (!ml_glb_req(M_GLB_REQ_CFG_ALLOC_EN, 100, "CFG_ALLOC_EN(stable)")) {
+				return;
+			}
+			(void)ml_wait_for(M_TILER_READY_LO, 1u, 1u, 100000);
+			ml_say("mali: shader cores powered by the host (mali_hctl=1): ready %#x tiler %#x\n",
+			    ml_rd(M_SHADER_READY_LO), ml_rd(M_TILER_READY_LO));
+		}
+	}
 
 	ml_kept = true;
 	klee_gpu_start();
