@@ -61,18 +61,22 @@
  *   - MT6899 PMIF/SPMI regulator enable hook for MT6363 VRFIO18 (1.70V) / VCN13 (1.35V)
  *     and MT6368 VCN33_1/VCN33_2/VANT18 (same regulator names in mt6899_pmic.c as MT6895).
  *     Provide callbacks via mt6899_connsys_hooks before running level 3 on cold power-up.
- *   - Required follow-up before claiming CONN_INFRA_RDY live-HW readiness:
- *     mt6899_pos_gen.c also configures OSC_CTL_0/1, CONN_INFRA_CFG_RC_CTL_0/1 (plus
- *     per-subsys GPS/BT/WF/TOP RC_CTL), CONN_INFRA_CFG_PWRCTRL0[6|0] (and [15:12]/[19:16]),
- *     and SPI_MCU_RECORD_CTL before asserting CONN_INFRA_RDY. Those register writes are
- *     NOT yet mirrored here; do not claim live-HW CONN_INFRA_RDY readiness until added
- *     and verified against mt6899_pos_gen.c.
+ *   - Required follow-up before claiming live-HW readiness:
+ *     OSC_CTL_0/1, CONN_INFRA_CFG_RC_CTL_0/1 (+ GPS/BT/WF/TOP RC_CTL), VS2_CTL_0/1/2_TOP,
+ *     SPI_MCU_RECORD_CTL, PWRCTRL0[15:12|19:16|6|0], and post-wake PWRCTRL1[16]
+ *     (CONN_INFRA_RDY) polling are now mirrored from mt6899_pos_gen.c. Live hardware
+ *     verification of EMI_REMAP (ATF SMC base ID), PMIC rails, and PWRCTRL1[16] is
+ *     still required.
  *
  * Boot-arg gating (OFF by default — zero MMIO accesses unless set):
  *   klee_connsys=0  disabled (default)
  *   klee_connsys=1  Step 1: read-only baseline + EMI factory-PA guard
  *   klee_connsys=2  + Step 2: SPM CONN power-on + INFRACFG_AO bus_prot clear + IP_VERSION check
  *   klee_connsys=3  + Step 3: D-die cfg (CMDBT) + A-die (0x6637) detect + WIFI-EMI verify
+ *   klee_connsys_direct_remap=0  refuse direct HOST_CSR EMI_REMAP write (default)
+ *   klee_connsys_direct_remap=1  if EMI_REMAP mismatches and EMI_REMAP_LOCK==0, attempt
+ *                                direct masked write of MCU_EMI (+ GPS_EMI) with barrier
+ *                                and readback; rollback cleanly if blocked by TZ/DEVAPC
  *
  * Usage:
  *   #define MT6899_CONNSYS_IMPLEMENTATION
@@ -104,6 +108,14 @@ extern "C" {
  * ============================================================================ */
 
 #define KLEE_CONNSYS_BOOT_ARG                   "klee_connsys"
+#define KLEE_CONNSYS_DIRECT_REMAP_BOOT_ARG      "klee_connsys_direct_remap"
+#define KLEE_CONNSYS_SMC_REMAP_BOOT_ARG         "klee_connsys_smc_remap"
+/* Verified from official bsp-klee-w-oss include/linux/soc/mediatek/mtk_sip_svc.h:
+ *   MTK_SIP_KERNEL_CONNSYS_CONTROL = MTK_SIP_SMC_CMD(0x534) = 0xC2000534
+ * and platform/mt6899/mt6899_atf.c:11-20:
+ *   arm_smccc_smc(0xC2000534, 70, 0, 0, 0, 0, 0, 0, &res); ret = res.a0; */
+#define KLEE_MTK_SIP_KERNEL_CONNSYS_CTRL        0xC2000534ULL
+#define KLEE_EMI_REMAP_MASK                     0x000FFFFFu     /* HOST_CSR +0x354/0x35C/0x360 [19:0] */
 
 /* Base addresses (KLEE_TOP_RGU_PHYS and KLEE_SRCLKEN_RC_PHYS live in mt6899_wireless_addrs.h) */
 #define KLEE_IOCFG_RT_PHYS                      0x11B50000ULL   /* DT reg[3], mt6899_pos_gen.h:106 */
@@ -183,11 +195,61 @@ extern "C" {
 #define KLEE_RGU_WFSYS_CPU_SW_RST_B             0x0120u
 #define KLEE_RGU_SEMA_M0_SW_RST_B               0x0158u         /* MT6899/6897/6878 only */
 
-/* CONN_CFG_ON (0x18001000) — mt6899_pos_gen.h:231-249, CODA/conn_cfg_on.h */
+/* CONN_CFG_ON (0x18001000) — mt6899_pos_gen.h:224-242, CODA/conn_cfg_on.h */
 /* KLEE_CFG_ON_PWRCTRL1 (0x0210u) is centralized in mt6899_wireless_addrs.h */
 #define KLEE_CFG_ON_ADIE_CTL                    0x0010u
 #define KLEE_CFG_ON_PWRCTRL0                    0x0200u
+#define KLEE_CFG_ON_PWRCTRL0_HW_CONTROL         (1u << 0)
+#define KLEE_CFG_ON_PWRCTRL0_WK_NEED_RS         (1u << 6)
+#define KLEE_CFG_ON_PWRCTRL0_SLP_RDY_MASK       0x0000F000u
+#define KLEE_CFG_ON_PWRCTRL0_SLP_RDY_VAL        0x00001000u
+#define KLEE_CFG_ON_PWRCTRL0_SLP_RDY_DIS_MASK   0x000F0000u
+#define KLEE_CFG_ON_PWRCTRL0_SLP_RDY_DIS_VAL    0x000D0000u
 #define KLEE_CFG_ON_PWRCTRL1_CONN_INFRA_RDY     (1u << 16)
+#define KLEE_CFG_ON_OSC_CTL_0                   0x0300u
+#define KLEE_CFG_ON_OSC_CTL_0_MASK              0x00FFFFFFu
+#define KLEE_CFG_ON_OSC_CTL_0_VAL               0x00080706u
+#define KLEE_CFG_ON_OSC_CTL_1                   0x0304u
+#define KLEE_CFG_ON_OSC_CTL_1_ACK_MASK          (1u << 16)
+#define KLEE_CFG_ON_OSC_STATUS                  0x030Cu
+#define KLEE_CFG_ON_RC_CTL_0                    0x0340u
+#define KLEE_CFG_ON_RC_CTL_0_OSC_LEGACY_EN      (1u << 0)
+#define KLEE_CFG_ON_RC_CTL_0_GPSSYS_EN          (1u << 4)
+#define KLEE_CFG_ON_RC_CTL_0_BTSYS_EN           (1u << 5)
+#define KLEE_CFG_ON_RC_CTL_0_WFSYS_EN           (1u << 6)
+#define KLEE_CFG_ON_RC_CTL_0_CONN_INFRA_EN      (1u << 7)
+#define KLEE_CFG_ON_RC_CTL_0_RC_BK_EN           (1u << 30)
+#define KLEE_CFG_ON_RC_CTL_0_OSC_LEGACY_OUT_EN  (1u << 31)
+#define KLEE_CFG_ON_RC_STATUS                   0x0344u
+#define KLEE_CFG_ON_RC_CTL_1                    0x0348u
+#define KLEE_CFG_ON_RC_CTL_1_GPSSYS_OUT_EN      (1u << 0)
+#define KLEE_CFG_ON_RC_CTL_1_BTSYS_OUT_EN       (1u << 1)
+#define KLEE_CFG_ON_RC_CTL_1_WFSYS_OUT_EN       (1u << 2)
+#define KLEE_CFG_ON_RC_CTL_1_CONN_INFRA_OUT_EN  (1u << 3)
+#define KLEE_CFG_ON_RC_CTL_1_OSC_MASK_BK_MASK   0x000000F0u
+#define KLEE_CFG_ON_RC_CTL_1_OSC_MASK_BK_VS2    0x000000F0u
+#define KLEE_CFG_ON_RC_CTL_1_OSC_MASK_BK_NO_VS2 0x000000C0u
+#define KLEE_CFG_ON_RC_CTL_1_EMI_RC_EN          (1u << 20)
+#define KLEE_CFG_ON_RC_CTL_0_GPS                0x0350u
+#define KLEE_CFG_ON_RC_CTL_1_GPS                0x0354u
+#define KLEE_CFG_ON_RC_CTL_0_BT                 0x0360u
+#define KLEE_CFG_ON_RC_CTL_1_BT                 0x0364u
+#define KLEE_CFG_ON_RC_CTL_0_WF                 0x0370u
+#define KLEE_CFG_ON_RC_CTL_1_WF                 0x0374u
+#define KLEE_CFG_ON_RC_CTL_0_TOP                0x0380u
+#define KLEE_CFG_ON_RC_CTL_1_TOP                0x0384u
+#define KLEE_CFG_ON_RC_CTL_0_SUB_ACK_MASK       (1u << 15)
+#define KLEE_CFG_ON_RC_CTL_1_SUB_STABLE_VAL     0x02080706u
+#define KLEE_CFG_ON_VS2_CTL_0_TOP               0x0388u
+#define KLEE_CFG_ON_VS2_CTL_0_ACK_MASK          (1u << 8)
+#define KLEE_CFG_ON_VS2_CTL_0_PWR_MODE          (1u << 14)
+#define KLEE_CFG_ON_VS2_CTL_1_TOP               0x0390u
+#define KLEE_CFG_ON_VS2_CTL_1_LEGACY_MASK       0xFFFF0000u
+#define KLEE_CFG_ON_VS2_CTL_1_LEGACY_VAL        0x07080000u
+#define KLEE_CFG_ON_VS2_CTL_1_RC_VAL            0x07080001u
+#define KLEE_CFG_ON_VS2_CTL_2_TOP               0x0394u
+#define KLEE_CFG_ON_VS2_CTL_2_MASK              0x000000FFu
+#define KLEE_CFG_ON_VS2_CTL_2_VAL               0x00000006u
 #define KLEE_CFG_ON_WF_SLP_CTRL                 0x0440u
 #define KLEE_CFG_ON_WF_SLP_STATUS               0x0444u
 #define KLEE_CFG_ON_WF_SLP_SW_EN                (1u << 0)
@@ -239,6 +301,12 @@ extern "C" {
 #define KLEE_CLKGEN_COEX_1_SET                  0x0074u
 #define KLEE_CLKGEN_COEX_1_CLR                  0x0078u
 
+/* CONN_DBG_CTL (0x18023000) — mt6899_consys_reg.c:116-184, CODA/conn_dbg_ctl.h */
+#define KLEE_DBG_CTL_CLOCK_DETECT               0x0000u
+#define KLEE_DBG_CTL_CLOCK_DETECT_CLR_PULSE     (1u << 0)
+#define KLEE_DBG_CTL_CLOCK_DETECT_OK_MASK       ((1u << 2) | (1u << 1))
+#define KLEE_DBG_CTL_BUS_TIMEOUT_IRQ            0x0400u
+
 /* CONN_AFE_CTL (0x18041000) — mt6899_pos_gen.h:295-302 */
 #define KLEE_AFE_RG_DIG_EN_01                   0x0000u
 #define KLEE_AFE_RG_DIG_EN_02                   0x0004u
@@ -246,12 +314,14 @@ extern "C" {
 #define KLEE_AFE_RG_DIG_TOP_01                  0x000Cu
 #define KLEE_AFE_RG_PLL_STB_TIME                0x00F4u
 
-/* CONN_RF_SPI_MST (0x18042000) — mt6899_consys_reg_offset.h:141-157 */
+/* CONN_RF_SPI_MST (0x18042000) — mt6899_consys_reg_offset.h:141-157, CODA/conn_rf_spi_mst_reg.h */
 #define KLEE_RFSPI_STA                          0x0000u
 #define KLEE_RFSPI_TOP_ADDR                     0x0050u
 #define KLEE_RFSPI_TOP_WDAT                     0x0054u
 #define KLEE_RFSPI_TOP_RDAT                     0x0058u
 #define KLEE_RFSPI_MCU_RECORD_CTL               0x0320u
+#define KLEE_RFSPI_MCU_RECORD_KIND_SEL_MASK     0x00003000u
+#define KLEE_RFSPI_MCU_RECORD_SUB_SEL_MASK      0x000001FFu
 #define KLEE_RFSPI_TOP_BUSY_BIT                 (1u << 5)
 #define KLEE_RFSPI_TOP_READ_FMT                 0x0000B000u
 #define KLEE_RFSPI_TOP_WRITE_FMT                0x0000A000u
@@ -284,6 +354,7 @@ extern "C" {
 #define KLEE_HOST_CSR_REMAP_EMI_LOCK            0x0364u
 #define KLEE_HOST_CSR_REMAP_MODE_SWITCH         0x0368u
 #define KLEE_HOST_CSR_SLP_CNT_CTL               0x0380u
+#define KLEE_HOST_CSR_CFG_ON_DBG                0x0A04u
 #define KLEE_HOST_CSR_CONNSYS_PWR_STATES        0x0A10u
 #define KLEE_HOST_CSR_WF_ON_MONFLG_EN           0x0B00u
 #define KLEE_HOST_CSR_WF_ON_MONFLG_SEL          0x0B04u
@@ -293,6 +364,10 @@ extern "C" {
 #define KLEE_SEMA_RFSPI_INDEX                   12u
 #define KLEE_SEMA_M2_OWN_STA(idx)               (0x2000u + ((idx) * 4u))
 #define KLEE_SEMA_M2_OWN_REL(idx)               (0x2200u + ((idx) * 4u))
+#define KLEE_SEMA_OWN_BY_M0_STA_REP_1           0x0400u
+#define KLEE_SEMA_OWN_BY_M1_STA_REP_1           0x1400u
+#define KLEE_SEMA_OWN_BY_M2_STA_REP_1           0x2400u
+#define KLEE_SEMA_OWN_BY_M3_STA_REP_1           0x3400u
 
 /* ATF SMC opids (connsys_smc.h:69; base function ID MTK_SIP_KERNEL_CONNSYS_CONTROL UNRESOLVED) */
 #define KLEE_SMC_CONNSYS_EMI_SET_REMAP_OPID     70u
@@ -373,12 +448,16 @@ struct klee_connsys_state {
 	bool     d_die_ready;
 	bool     adie_ready;
 	bool     is_52m;
+	bool     rc_mode;
+	bool     conn_infra_rdy;
 	uint32_t conn_hw_ver;
 	uint32_t adie_id;
 	uint32_t emi_remap_val;
 	uint32_t emi_lock_val;
+	uint32_t pwrctrl1_val;
 	vm_offset_t spm;
 	vm_offset_t infracfg;
+	vm_offset_t srclken_rc;
 	vm_offset_t gpio;
 	vm_offset_t iocfg_rt;
 	vm_offset_t rgu_on;
@@ -387,6 +466,7 @@ struct klee_connsys_state {
 	vm_offset_t bus_cr_on;
 	vm_offset_t conn_cfg;
 	vm_offset_t clkgen;
+	vm_offset_t dbg_ctl;
 	vm_offset_t afe_ctl;
 	vm_offset_t rfspi;
 	vm_offset_t bus_cr;
@@ -466,6 +546,29 @@ static inline void
 klee_c_clr32(vm_offset_t base, uint32_t ofs, uint32_t bits)
 {
 	klee_c_wr32(base, ofs, klee_c_rd32(base, ofs) & ~bits);
+}
+
+static inline int64_t
+klee_connsys_smc_emi_remap(void)
+{
+#if defined(__arm64__)
+	register uint64_t x0 __asm__("x0") = KLEE_MTK_SIP_KERNEL_CONNSYS_CTRL;
+	register uint64_t x1 __asm__("x1") = (uint64_t)KLEE_SMC_CONNSYS_EMI_SET_REMAP_OPID;
+	register uint64_t x2 __asm__("x2") = 0ULL;
+	register uint64_t x3 __asm__("x3") = 0ULL;
+	register uint64_t x4 __asm__("x4") = 0ULL;
+	register uint64_t x5 __asm__("x5") = 0ULL;
+	register uint64_t x6 __asm__("x6") = 0ULL;
+	register uint64_t x7 __asm__("x7") = 0ULL;
+	__asm__ volatile("smc #0"
+	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+	      "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+	    :
+	    : "memory");
+	return (int64_t)x0;
+#else
+	return -1;
+#endif
 }
 
 static bool
@@ -643,20 +746,112 @@ klee_connsys_step1_baseline(struct klee_connsys_state *st)
 }
 
 static void
+klee_connsys_dump_diag(const struct klee_connsys_state *st, const char *tag)
+{
+	uint32_t clk_det = 0;
+
+	if (st == NULL || !st->conn_powered || !st->bus_prot_clear) {
+		return;
+	}
+	if (st->spm != 0 && st->infracfg != 0) {
+		darwin_say("connsys: mt6899: diag[%s] SPM[0x0000/0x0e04]=0x%08x/0x%08x "
+		    "INFRA[0xc40/0xc4c/0xc90/0xc9c]=0x%08x/0x%08x/0x%08x/0x%08x\n",
+		    tag,
+		    klee_c_rd32(st->spm, KLEE_SPM_POWERON_CONFIG_EN),
+		    klee_c_rd32(st->spm, KLEE_SPM_CONN_PWR_CON),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_STA_0),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_RDY_0),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_STA_0),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0));
+	}
+	if (st->srclken_rc != 0 && st->conn_cfg != 0) {
+		darwin_say("connsys: mt6899: diag[%s] SRCLKEN_RC[0x004]=0x%08x "
+		    "CONN_CFG[ver/efuse]=0x%08x/0x%08x\n",
+		    tag,
+		    klee_c_rd32(st->srclken_rc, KLEE_SRCLKEN_RC_CENTRAL_CFG1_OFS),
+		    klee_c_rd32(st->conn_cfg, KLEE_CONN_CFG_IP_VERSION),
+		    klee_c_rd32(st->conn_cfg, KLEE_CONN_CFG_EFUSE));
+	}
+	if (st->host_csr != 0) {
+		darwin_say("connsys: mt6899: diag[%s] HOST_CSR remap[mcu/md/gps/lock/mode]="
+		    "0x%08x/0x%08x/0x%08x/0x%08x/0x%08x wake/dbg/pwr=0x%08x/0x%08x/0x%08x\n",
+		    tag,
+		    klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MCU_EMI),
+		    klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MD_SHARE_EMI),
+		    klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_GPS_EMI),
+		    klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_EMI_LOCK),
+		    klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MODE_SWITCH),
+		    klee_c_rd32(st->host_csr, KLEE_HOST_CSR_WAKEPU_TOP),
+		    klee_c_rd32(st->host_csr, KLEE_HOST_CSR_CFG_ON_DBG),
+		    klee_c_rd32(st->host_csr, KLEE_HOST_CSR_CONNSYS_PWR_STATES));
+	}
+	if (st->cfg_on != 0) {
+		darwin_say("connsys: mt6899: diag[%s] CFG_ON pwr[0/1]=0x%08x/0x%08x "
+		    "osc[0/1/sta]=0x%08x/0x%08x/0x%08x rc[0/1/sta]=0x%08x/0x%08x/0x%08x "
+		    "vs2[0/1/2]=0x%08x/0x%08x/0x%08x\n",
+		    tag,
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_PWRCTRL0),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_PWRCTRL1),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_OSC_CTL_0),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_OSC_CTL_1),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_OSC_STATUS),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_RC_STATUS),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_0_TOP),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_1_TOP),
+		    klee_c_rd32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_2_TOP));
+	}
+	if (st->bus_cr != 0 && st->bus_cr_on != 0 && st->rfspi != 0 && st->rgu_on != 0) {
+		darwin_say("connsys: mt6899: diag[%s] BUS_CR peri[wf/bt/gps/scp]="
+		    "0x%08x/0x%08x/0x%08x/0x%08x to[off/on/von]=0x%08x/0x%08x/0x%08x "
+		    "rgu[off/wf/bgf]=0x%08x/0x%08x/0x%08x rfspi_rec=0x%08x\n",
+		    tag,
+		    klee_c_rd32(st->bus_cr, KLEE_BUS_CR_REMAP_WF_PERI),
+		    klee_c_rd32(st->bus_cr, KLEE_BUS_CR_REMAP_BT_PERI),
+		    klee_c_rd32(st->bus_cr, KLEE_BUS_CR_REMAP_GPS_PERI),
+		    klee_c_rd32(st->bus_cr, KLEE_BUS_CR_SCPSYS_SRAM_BASE),
+		    klee_c_rd32(st->bus_cr, KLEE_BUS_CR_OFF_TIMEOUT_CTRL),
+		    klee_c_rd32(st->bus_cr_on, KLEE_BUS_CR_ON_ON_TIMEOUT_CTRL),
+		    klee_c_rd32(st->bus_cr_on, KLEE_BUS_CR_ON_VON_TIMEOUT_CTRL),
+		    klee_c_rd32(st->rgu_on, KLEE_RGU_CONN_INFRA_OFF_TOP_PWR_CTL),
+		    klee_c_rd32(st->rgu_on, KLEE_RGU_WFSYS_ON_TOP_PWR_CTL),
+		    klee_c_rd32(st->rgu_on, KLEE_RGU_BGFYS_ON_TOP_PWR_CTL),
+		    klee_c_rd32(st->rfspi, KLEE_RFSPI_MCU_RECORD_CTL));
+	}
+	if (st->dbg_ctl != 0) {
+		klee_c_wr32(st->dbg_ctl, KLEE_DBG_CTL_CLOCK_DETECT,
+		    KLEE_DBG_CTL_CLOCK_DETECT_CLR_PULSE);
+		delay(20);
+		clk_det = klee_c_rd32(st->dbg_ctl, KLEE_DBG_CTL_CLOCK_DETECT);
+		darwin_say("connsys: mt6899: diag[%s] DBG_CTL clk_det=0x%08x(bits2:1=0x%x expect 0x6) "
+		    "to_irq=0x%08x\n",
+		    tag, clk_det, (clk_det & KLEE_DBG_CTL_CLOCK_DETECT_OK_MASK),
+		    klee_c_rd32(st->dbg_ctl, KLEE_DBG_CTL_BUS_TIMEOUT_IRQ));
+	}
+}
+
+static void
 klee_connsys_power_rollback(struct klee_connsys_state *st)
 {
-	/* Mirror of mt6899_pos_gen.c:365-449 power-off sequence */
+	bool p1, p2, p3, p4;
+
+	if (st->bus_prot_clear && st->host_csr != 0) {
+		klee_c_wr32(st->host_csr, KLEE_HOST_CSR_WAKEPU_TOP, 0u);
+	}
+
+	/* Mirror of mt6899_pos_gen.c:342-450 power-off sequence */
 	klee_c_wr32(st->infracfg, KLEE_INFRA_PROT_SET_0, KLEE_INFRA_PROT_AP2CONN_AHB_TX);
-	(void)klee_c_poll_bit(st->infracfg, KLEE_INFRA_PROT_RDY_0,
+	p1 = klee_c_poll_bit(st->infracfg, KLEE_INFRA_PROT_RDY_0,
 	    KLEE_INFRA_PROT_AP2CONN_AHB_TX, KLEE_INFRA_PROT_AP2CONN_AHB_TX, 100, 500, NULL);
 	klee_c_wr32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_SET_0, KLEE_INFRA_PROT_AP2CONN_AHB_RX);
-	(void)klee_c_poll_bit(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0,
+	p2 = klee_c_poll_bit(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0,
 	    KLEE_INFRA_PROT_AP2CONN_AHB_RX, KLEE_INFRA_PROT_AP2CONN_AHB_RX, 100, 500, NULL);
 	klee_c_wr32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_SET_0, KLEE_INFRA_PROT_CONN2AP_AXI_TX);
-	(void)klee_c_poll_bit(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0,
+	p3 = klee_c_poll_bit(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0,
 	    KLEE_INFRA_PROT_CONN2AP_AXI_TX, KLEE_INFRA_PROT_CONN2AP_AXI_TX, 100, 500, NULL);
 	klee_c_wr32(st->infracfg, KLEE_INFRA_PROT_SET_0, KLEE_INFRA_PROT_CONN2AP_AXI_RX);
-	(void)klee_c_poll_bit(st->infracfg, KLEE_INFRA_PROT_RDY_0,
+	p4 = klee_c_poll_bit(st->infracfg, KLEE_INFRA_PROT_RDY_0,
 	    KLEE_INFRA_PROT_CONN2AP_AXI_RX, KLEE_INFRA_PROT_CONN2AP_AXI_RX, 100, 500, NULL);
 
 	klee_c_set32(st->spm, KLEE_SPM_CONN_PWR_CON, KLEE_SPM_PWR_ISO);
@@ -666,7 +861,15 @@ klee_connsys_power_rollback(struct klee_connsys_state *st)
 	klee_c_clr32(st->spm, KLEE_SPM_CONN_PWR_CON, KLEE_SPM_PWR_ON | KLEE_SPM_PWR_ON_2ND);
 	st->conn_powered = false;
 	st->bus_prot_clear = false;
-	darwin_say("connsys: mt6899: [2] rolled back CONN power domain\n");
+	st->conn_infra_rdy = false;
+	darwin_say("connsys: mt6899: [2] rolled back CONN domain (prot_set=%d/%d/%d/%d "
+	    "SPM[0x0e04]=0x%08x INFRA[0xc40/0xc4c/0xc90/0xc9c]=0x%08x/0x%08x/0x%08x/0x%08x)\n",
+	    p1 ? 1 : 0, p2 ? 1 : 0, p3 ? 1 : 0, p4 ? 1 : 0,
+	    klee_c_rd32(st->spm, KLEE_SPM_CONN_PWR_CON),
+	    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_STA_0),
+	    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_RDY_0),
+	    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_STA_0),
+	    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0));
 }
 
 static int
@@ -674,6 +877,10 @@ klee_connsys_step2_power_on(struct klee_connsys_state *st)
 {
 	uint32_t conn_con = 0, rdy = 0, ver = 0;
 	bool ack1, ack2, rx_ok, tx_ok;
+
+	darwin_say("connsys: mt6899: [2] pre SPM[0x0000]=0x%08x SPM[0x0e04]=0x%08x\n",
+	    klee_c_rd32(st->spm, KLEE_SPM_POWERON_CONFIG_EN),
+	    klee_c_rd32(st->spm, KLEE_SPM_CONN_PWR_CON));
 
 	if (!st->conn_powered) {
 		klee_c_rmw32(st->spm, KLEE_SPM_POWERON_CONFIG_EN,
@@ -683,7 +890,9 @@ klee_connsys_step2_power_on(struct klee_connsys_state *st)
 		ack1 = klee_c_poll_bit(st->spm, KLEE_SPM_CONN_PWR_CON,
 		    KLEE_SPM_PWR_ACK, KLEE_SPM_PWR_ACK, 10, 500, &conn_con);
 		if (!ack1) {
-			darwin_say("connsys: mt6899: [2] primary PWR_ACK timeout (0x%08x)\n", conn_con);
+			darwin_say("connsys: mt6899: [2] primary PWR_ACK timeout "
+			    "(SPM[0x0000]=0x%08x SPM[0x0e04]=0x%08x)\n",
+			    klee_c_rd32(st->spm, KLEE_SPM_POWERON_CONFIG_EN), conn_con);
 			klee_c_clr32(st->spm, KLEE_SPM_CONN_PWR_CON, KLEE_SPM_PWR_ON);
 			return -1;
 		}
@@ -692,7 +901,9 @@ klee_connsys_step2_power_on(struct klee_connsys_state *st)
 		ack2 = klee_c_poll_bit(st->spm, KLEE_SPM_CONN_PWR_CON,
 		    KLEE_SPM_PWR_ACK_2ND, KLEE_SPM_PWR_ACK_2ND, 10, 500, &conn_con);
 		if (!ack2) {
-			darwin_say("connsys: mt6899: [2] secondary PWR_ACK_2ND timeout (0x%08x)\n", conn_con);
+			darwin_say("connsys: mt6899: [2] secondary PWR_ACK_2ND timeout "
+			    "(SPM[0x0000]=0x%08x SPM[0x0e04]=0x%08x)\n",
+			    klee_c_rd32(st->spm, KLEE_SPM_POWERON_CONFIG_EN), conn_con);
 			klee_c_clr32(st->spm, KLEE_SPM_CONN_PWR_CON, KLEE_SPM_PWR_ON | KLEE_SPM_PWR_ON_2ND);
 			return -1;
 		}
@@ -710,7 +921,13 @@ klee_connsys_step2_power_on(struct klee_connsys_state *st)
 	rx_ok = klee_c_poll_bit(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0,
 	    KLEE_INFRA_PROT_AP2CONN_AHB_RX, 0u, 100, 500, &rdy);
 	if (!rx_ok) {
-		darwin_say("connsys: mt6899: [2] AP2CONN AHB RX prot clear timeout (0x%08x)\n", rdy);
+		darwin_say("connsys: mt6899: [2] AP2CONN AHB RX prot clear timeout (0x%08x) "
+		    "INFRA[0xc40/0xc4c/0xc90/0xc9c]=0x%08x/0x%08x/0x%08x/0x%08x\n",
+		    rdy,
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_STA_0),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_RDY_0),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_STA_0),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0));
 		klee_connsys_power_rollback(st);
 		return -1;
 	}
@@ -719,7 +936,13 @@ klee_connsys_step2_power_on(struct klee_connsys_state *st)
 	tx_ok = klee_c_poll_bit(st->infracfg, KLEE_INFRA_PROT_RDY_0,
 	    KLEE_INFRA_PROT_AP2CONN_AHB_TX, 0u, 100, 500, &rdy);
 	if (!tx_ok) {
-		darwin_say("connsys: mt6899: [2] AP2CONN AHB TX prot clear timeout (0x%08x)\n", rdy);
+		darwin_say("connsys: mt6899: [2] AP2CONN AHB TX prot clear timeout (0x%08x) "
+		    "INFRA[0xc40/0xc4c/0xc90/0xc9c]=0x%08x/0x%08x/0x%08x/0x%08x\n",
+		    rdy,
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_STA_0),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_RDY_0),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_STA_0),
+		    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0));
 		klee_connsys_power_rollback(st);
 		return -1;
 	}
@@ -728,6 +951,15 @@ klee_connsys_step2_power_on(struct klee_connsys_state *st)
 	klee_c_wr32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_CLR_0, KLEE_INFRA_PROT_CONN2AP_AXI_TX);
 	delay(5000);
 	st->bus_prot_clear = true;
+
+	darwin_say("connsys: mt6899: [2] post SPM[0x0000]=0x%08x SPM[0x0e04]=0x%08x "
+	    "INFRA[0xc40/0xc4c/0xc90/0xc9c]=0x%08x/0x%08x/0x%08x/0x%08x\n",
+	    klee_c_rd32(st->spm, KLEE_SPM_POWERON_CONFIG_EN),
+	    klee_c_rd32(st->spm, KLEE_SPM_CONN_PWR_CON),
+	    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_STA_0),
+	    klee_c_rd32(st->infracfg, KLEE_INFRA_PROT_RDY_0),
+	    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_STA_0),
+	    klee_c_rd32(st->infracfg, KLEE_INFRA_MCU_CONNSYS_PROT_RDY_0));
 
 	st->conn_cfg = ml_io_map((vm_offset_t)KLEE_CONN_CFG_PHYS, 0x1000u);
 	if (st->conn_cfg == 0) {
@@ -753,6 +985,183 @@ klee_connsys_step2_power_on(struct klee_connsys_state *st)
 	return 0;
 }
 
+static void
+klee_connsys_low_power_setting(struct klee_connsys_state *st)
+{
+	/* Mirror of connsys_low_power_setting_mt6899_gen() (mt6899_pos_gen.c:1619-2099) */
+	const bool vs2_pwr_mode = true;
+	bool rc_mode;
+
+	rc_mode = (klee_c_rd32(st->srclken_rc, KLEE_SRCLKEN_RC_CENTRAL_CFG1_OFS) & 0x1u) != 0u;
+	st->rc_mode = rc_mode;
+
+	/* Unmask off2on slpprot_rdy enable/disable checkers @conn_infra off power off */
+	klee_c_rmw32(st->cfg_on, KLEE_CFG_ON_PWRCTRL0,
+	    KLEE_CFG_ON_PWRCTRL0_SLP_RDY_MASK, KLEE_CFG_ON_PWRCTRL0_SLP_RDY_VAL);
+	klee_c_rmw32(st->cfg_on, KLEE_CFG_ON_PWRCTRL0,
+	    KLEE_CFG_ON_PWRCTRL0_SLP_RDY_DIS_MASK, KLEE_CFG_ON_PWRCTRL0_SLP_RDY_DIS_VAL);
+
+	if (!rc_mode) {
+		klee_c_clr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0, KLEE_CFG_ON_RC_CTL_0_CONN_INFRA_EN);
+		klee_c_rmw32(st->cfg_on, KLEE_CFG_ON_OSC_CTL_0,
+		    KLEE_CFG_ON_OSC_CTL_0_MASK, KLEE_CFG_ON_OSC_CTL_0_VAL);
+		klee_c_clr32(st->cfg_on, KLEE_CFG_ON_OSC_CTL_1, KLEE_CFG_ON_OSC_CTL_1_ACK_MASK);
+
+		if (vs2_pwr_mode) {
+			klee_c_set32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_0_TOP,
+			    KLEE_CFG_ON_VS2_CTL_0_PWR_MODE);
+			klee_c_rmw32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_2_TOP,
+			    KLEE_CFG_ON_VS2_CTL_2_MASK, KLEE_CFG_ON_VS2_CTL_2_VAL);
+			klee_c_rmw32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_1_TOP,
+			    KLEE_CFG_ON_VS2_CTL_1_LEGACY_MASK, KLEE_CFG_ON_VS2_CTL_1_LEGACY_VAL);
+			klee_c_clr32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_0_TOP,
+			    KLEE_CFG_ON_VS2_CTL_0_ACK_MASK);
+		}
+	} else {
+		/* Per-subsystem RC OSC control stable time + unmask conn_srcclkena_ack */
+		klee_c_wr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1_GPS, KLEE_CFG_ON_RC_CTL_1_SUB_STABLE_VAL);
+		klee_c_clr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0_GPS, KLEE_CFG_ON_RC_CTL_0_SUB_ACK_MASK);
+		klee_c_wr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1_BT, KLEE_CFG_ON_RC_CTL_1_SUB_STABLE_VAL);
+		klee_c_clr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0_BT, KLEE_CFG_ON_RC_CTL_0_SUB_ACK_MASK);
+		klee_c_wr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1_WF, KLEE_CFG_ON_RC_CTL_1_SUB_STABLE_VAL);
+		klee_c_clr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0_WF, KLEE_CFG_ON_RC_CTL_0_SUB_ACK_MASK);
+		klee_c_wr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1_TOP, KLEE_CFG_ON_RC_CTL_1_SUB_STABLE_VAL);
+		klee_c_clr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0_TOP, KLEE_CFG_ON_RC_CTL_0_SUB_ACK_MASK);
+
+		if (vs2_pwr_mode) {
+			klee_c_set32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_0_TOP,
+			    KLEE_CFG_ON_VS2_CTL_0_PWR_MODE);
+			klee_c_rmw32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_2_TOP,
+			    KLEE_CFG_ON_VS2_CTL_2_MASK, KLEE_CFG_ON_VS2_CTL_2_VAL);
+			klee_c_wr32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_1_TOP,
+			    KLEE_CFG_ON_VS2_CTL_1_RC_VAL);
+			klee_c_clr32(st->cfg_on, KLEE_CFG_ON_VS2_CTL_0_TOP,
+			    KLEE_CFG_ON_VS2_CTL_0_ACK_MASK);
+		}
+
+		/* Enable RC outputs (top first, 30us, then GPS/BT/WF) and RC mode enables */
+		klee_c_set32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1, KLEE_CFG_ON_RC_CTL_1_CONN_INFRA_OUT_EN);
+		delay(30);
+		klee_c_set32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1, KLEE_CFG_ON_RC_CTL_1_GPSSYS_OUT_EN);
+		klee_c_set32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1, KLEE_CFG_ON_RC_CTL_1_BTSYS_OUT_EN);
+		klee_c_set32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1, KLEE_CFG_ON_RC_CTL_1_WFSYS_OUT_EN);
+		klee_c_set32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0, KLEE_CFG_ON_RC_CTL_0_GPSSYS_EN);
+		klee_c_set32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0, KLEE_CFG_ON_RC_CTL_0_BTSYS_EN);
+		klee_c_set32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0, KLEE_CFG_ON_RC_CTL_0_WFSYS_EN);
+
+		/* Route conn_srcclkena via EMI ctl, disable legacy OSC ctl/out */
+		klee_c_set32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1, KLEE_CFG_ON_RC_CTL_1_EMI_RC_EN);
+		klee_c_clr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0, KLEE_CFG_ON_RC_CTL_0_OSC_LEGACY_OUT_EN);
+		klee_c_clr32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0, KLEE_CFG_ON_RC_CTL_0_OSC_LEGACY_EN);
+
+		klee_c_rmw32(st->cfg_on, KLEE_CFG_ON_OSC_CTL_0,
+		    KLEE_CFG_ON_OSC_CTL_0_MASK, KLEE_CFG_ON_OSC_CTL_0_VAL);
+		klee_c_clr32(st->cfg_on, KLEE_CFG_ON_OSC_CTL_1, KLEE_CFG_ON_OSC_CTL_1_ACK_MASK);
+		klee_c_set32(st->cfg_on, KLEE_CFG_ON_RC_CTL_0, KLEE_CFG_ON_RC_CTL_0_RC_BK_EN);
+		klee_c_rmw32(st->cfg_on, KLEE_CFG_ON_RC_CTL_1,
+		    KLEE_CFG_ON_RC_CTL_1_OSC_MASK_BK_MASK,
+		    vs2_pwr_mode ? KLEE_CFG_ON_RC_CTL_1_OSC_MASK_BK_VS2 :
+		                   KLEE_CFG_ON_RC_CTL_1_OSC_MASK_BK_NO_VS2);
+	}
+
+	/* Prevent subsys power on/off in a short interval */
+	klee_c_rmw32(st->rgu_on, KLEE_RGU_BGFYS_ON_TOP_PWR_CTL, 0xFFFF0040u, 0x42540000u);
+	klee_c_rmw32(st->rgu_on, KLEE_RGU_WFSYS_ON_TOP_PWR_CTL, 0xFFFF0040u, 0x57460000u);
+
+	/* EMI DDR_EN timeout, bus DCM, security & MT6899 bus timeouts */
+	klee_c_set32(st->conn_cfg, KLEE_CONN_CFG_EMI_CTL_0, (1u << 18));
+	klee_c_rmw32(st->conn_cfg, KLEE_CONN_CFG_EMI_CTL_0, 0x00007FF0u, 0x00003FF0u);
+	klee_c_set32(st->conn_cfg, KLEE_CONN_CFG_EMI_CTL_0, (1u << 15));
+
+	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_OFF_DCM_CTL_1, (1u << 14));
+	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_OFF_DCM_CTL_1, (1u << 16));
+	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_VON_DCM_CTL_1, (1u << 14));
+	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_VON_DCM_CTL_1, (1u << 16));
+	klee_c_rmw32(st->bus_cr, KLEE_BUS_CR_LIGHT_SECURITY_CTRL, 0x00000C63u, 0x00000C63u);
+
+	klee_c_rmw32(st->bus_cr,    KLEE_BUS_CR_OFF_TIMEOUT_CTRL,    0x7F8u, 0x268u);
+	klee_c_set32(st->bus_cr,    KLEE_BUS_CR_OFF_TIMEOUT_CTRL,    1u);
+	klee_c_rmw32(st->bus_cr_on, KLEE_BUS_CR_ON_ON_TIMEOUT_CTRL,  0x7F8u, 0x188u);
+	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_ON_TIMEOUT_CTRL,  1u);
+	klee_c_rmw32(st->bus_cr_on, KLEE_BUS_CR_ON_VON_TIMEOUT_CTRL, 0x7F8u, 0x010u);
+	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_VON_TIMEOUT_CTRL, 1u);
+
+	klee_c_set32(st->off_dbg, 0x000u, (1u << 9));
+	klee_c_rmw32(st->off_dbg, 0x000u, 0xFFFF0000u, 0x11DF0000u);
+	klee_c_set32(st->off_dbg, 0x000u, (1u << 2));
+	klee_c_set32(st->off_dbg, 0x000u, (1u << 3));
+	klee_c_set32(st->off_dbg, 0x000u, (1u << 4));
+	klee_c_clr32(st->off_dbg, 0x000u, (1u << 9));
+
+	/* Clocks + SPI_MCU_RECORD_CTL + sleep counter + COEX + CMDBT download */
+	klee_c_set32(st->clkgen, KLEE_CLKGEN_BPLL_DIV_1, 1u);
+	klee_c_set32(st->clkgen, KLEE_CLKGEN_BPLL_DIV_2, 1u);
+	klee_c_set32(st->clkgen, KLEE_CLKGEN_WPLL_DIV_1, 1u);
+	klee_c_set32(st->clkgen, KLEE_CLKGEN_WPLL_DIV_2, 1u);
+	klee_c_clr32(st->clkgen, KLEE_CLKGEN_RFSPI_CK_CTRL, (1u << 7));
+	klee_c_set32(st->clkgen, KLEE_CLKGEN_RFSPI_CK_CTRL, (1u << 6));
+	klee_c_set32(st->clkgen, KLEE_CLKGEN_RFSPI_CK_CTRL, (1u << 4));
+
+	klee_c_rmw32(st->rfspi, KLEE_RFSPI_MCU_RECORD_CTL,
+	    KLEE_RFSPI_MCU_RECORD_KIND_SEL_MASK, 0x0u);
+	klee_c_rmw32(st->rfspi, KLEE_RFSPI_MCU_RECORD_CTL,
+	    KLEE_RFSPI_MCU_RECORD_SUB_SEL_MASK, KLEE_RFSPI_MCU_RECORD_SUB_SEL_MASK);
+
+	klee_c_set32(st->host_csr, KLEE_HOST_CSR_SLP_CNT_CTL, (1u << 31));
+	klee_c_set32(st->host_csr, KLEE_HOST_CSR_SLP_CNT_CTL, 1u);
+	klee_c_wr32(st->clkgen, KLEE_CLKGEN_COEX_0_SET, 0xFFFFFFFFu);
+	klee_c_rmw32(st->clkgen, KLEE_CLKGEN_COEX_1_SET, 0xFFFFu, 0xFFFFu);
+	klee_c_clr32(st->clkgen, KLEE_CLKGEN_BUS, 1u);
+
+	klee_c_wr32(st->conn_cfg, KLEE_CONN_CFG_CMDBT_FETCH_START_ADDR0, 0x18050200u);
+	for (uint32_t i = 0; i < 1024u; i++) {
+		klee_c_wr32(st->sysram, i * 4u, g_klee_cmdbt_mt6899[i]);
+	}
+
+	/* conn_infra wakeup needs CMDBT restore first, then enable HW control (dsleep) */
+	klee_c_set32(st->cfg_on, KLEE_CFG_ON_PWRCTRL0, KLEE_CFG_ON_PWRCTRL0_WK_NEED_RS);
+	klee_c_set32(st->cfg_on, KLEE_CFG_ON_PWRCTRL0, KLEE_CFG_ON_PWRCTRL0_HW_CONTROL);
+}
+
+static int
+klee_connsys_wakeup_and_verify(struct klee_connsys_state *st)
+{
+	/* Mirror of consys_conninfra_wakeup_mt6899_gen() (mt6899_pos_gen.c:2102-2140) */
+	uint32_t ver = 0, pwr1 = 0;
+	bool ip_ok = false, rdy_ok;
+
+	klee_c_wr32(st->host_csr, KLEE_HOST_CSR_WAKEPU_TOP, 1u);
+	delay(200);
+
+	for (int i = 0; i < 11; i++) {
+		ver = klee_c_rd32(st->conn_cfg, KLEE_CONN_CFG_IP_VERSION);
+		if (ver == KLEE_CONN_HW_VER_EXPECT) {
+			ip_ok = true;
+			break;
+		}
+		delay(1000);
+	}
+	st->conn_hw_ver = ver;
+	st->chipid_ok = ip_ok;
+	if (!ip_ok) {
+		darwin_say("connsys: mt6899: [3] post-LP wakeup IP_VERSION=0x%08x (expect 0x%08x)\n",
+		    ver, KLEE_CONN_HW_VER_EXPECT);
+		klee_connsys_dump_diag(st, "post-wake-ip-fail");
+		return -1;
+	}
+
+	rdy_ok = klee_c_poll_bit(st->cfg_on, KLEE_CFG_ON_PWRCTRL1,
+	    KLEE_CFG_ON_PWRCTRL1_CONN_INFRA_RDY, KLEE_CFG_ON_PWRCTRL1_CONN_INFRA_RDY,
+	    10, 500, &pwr1);
+	st->pwrctrl1_val = pwr1;
+	st->conn_infra_rdy = rdy_ok;
+	darwin_say("connsys: mt6899: [3] LP+wakeup rc_mode=%d IP_VERSION=0x%08x "
+	    "PWRCTRL1=0x%08x (CONN_INFRA_RDY=%s)\n",
+	    st->rc_mode ? 1 : 0, ver, pwr1, rdy_ok ? "1" : "0-TIMEOUT");
+	klee_connsys_dump_diag(st, "post-init");
+	return 0;
+}
+
 static int
 klee_connsys_step3_ddie_adie(struct klee_connsys_state *st,
                              const struct klee_connsys_hooks *hooks)
@@ -760,6 +1169,7 @@ klee_connsys_step3_ddie_adie(struct klee_connsys_state *st,
 	uint32_t d_efuse, ck_sta = 0, spi_sta = 0, adie_id = 0;
 	bool ck_ok, sema_ok, spi1_ok = false, spi2_ok = false;
 
+	st->srclken_rc = ml_io_map((vm_offset_t)KLEE_SRCLKEN_RC_PHYS,          KLEE_SRCLKEN_RC_SIZE);
 	st->gpio       = ml_io_map((vm_offset_t)KLEE_GPIO_PHYS,                0x1000u);
 	st->iocfg_rt   = ml_io_map((vm_offset_t)KLEE_IOCFG_RT_PHYS,            KLEE_IOCFG_RT_SIZE);
 	st->rgu_on     = ml_io_map((vm_offset_t)KLEE_CONN_RGU_ON_PHYS,         0x1000u);
@@ -767,42 +1177,173 @@ klee_connsys_step3_ddie_adie(struct klee_connsys_state *st,
 	st->wt_slp     = ml_io_map((vm_offset_t)KLEE_CONN_WT_SLP_CTL_PHYS,     0x1000u);
 	st->bus_cr_on  = ml_io_map((vm_offset_t)KLEE_CONN_BUS_CR_ON_PHYS,      0x1000u);
 	st->clkgen     = ml_io_map((vm_offset_t)KLEE_CONN_CLKGEN_TOP_PHYS,     0x1000u);
+	st->dbg_ctl    = ml_io_map((vm_offset_t)KLEE_CONN_DBG_CTL_PHYS,        0x1000u);
 	st->afe_ctl    = ml_io_map((vm_offset_t)KLEE_CONN_AFE_CTL_PHYS,        0x1000u);
 	st->rfspi      = ml_io_map((vm_offset_t)KLEE_CONN_RF_SPI_MST_PHYS,     0x1000u);
 	st->bus_cr     = ml_io_map((vm_offset_t)KLEE_CONN_BUS_CR_PHYS,         0x1000u);
 	st->off_dbg    = ml_io_map((vm_offset_t)KLEE_CONN_OFF_DBG_CTRL_AO_PHYS,0x1000u);
 	st->sysram     = ml_io_map((vm_offset_t)KLEE_CONN_INFRA_SYSRAM_PHYS,   KLEE_CONN_INFRA_SYSRAM_SIZE);
 	st->host_csr   = ml_io_map((vm_offset_t)KLEE_CONN_HOST_CSR_TOP_PHYS,   0x1000u);
-	st->sema       = ml_io_map((vm_offset_t)KLEE_CONN_SEMAPHORE_PHYS,      0x3000u);
+	st->sema       = ml_io_map((vm_offset_t)KLEE_CONN_SEMAPHORE_PHYS,      0x4000u);
 	st->consys_emi = ml_io_map((vm_offset_t)KLEE_CONSYS_EMI_PA,            KLEE_CONSYS_EMI_SIZE);
 
-	if (!st->gpio || !st->iocfg_rt || !st->rgu_on || !st->cfg_on || !st->wt_slp ||
-	    !st->bus_cr_on || !st->clkgen || !st->afe_ctl || !st->rfspi || !st->bus_cr ||
-	    !st->off_dbg || !st->sysram || !st->host_csr || !st->sema || !st->consys_emi) {
-		darwin_say("connsys: mt6899: [3] one or more MMIO/EMI windows failed to map\n");
+	if (!st->srclken_rc || !st->gpio || !st->iocfg_rt || !st->rgu_on || !st->cfg_on ||
+	    !st->wt_slp || !st->bus_cr_on || !st->clkgen || !st->dbg_ctl || !st->afe_ctl ||
+	    !st->rfspi || !st->bus_cr || !st->off_dbg || !st->sysram || !st->host_csr ||
+	    !st->sema || !st->consys_emi) {
+		darwin_say("connsys: mt6899: [3] MMIO/EMI map failed (rc=%d gpio=%d io=%d "
+		    "rgu=%d cfg=%d wt=%d bco=%d clk=%d dbg=%d afe=%d spi=%d bc=%d "
+		    "odbg=%d sram=%d hcsr=%d sema=%d emi=%d)\n",
+		    st->srclken_rc != 0, st->gpio != 0, st->iocfg_rt != 0, st->rgu_on != 0,
+		    st->cfg_on != 0, st->wt_slp != 0, st->bus_cr_on != 0, st->clkgen != 0,
+		    st->dbg_ctl != 0, st->afe_ctl != 0, st->rfspi != 0, st->bus_cr != 0,
+		    st->off_dbg != 0, st->sysram != 0, st->host_csr != 0, st->sema != 0,
+		    st->consys_emi != 0);
+		klee_connsys_power_rollback(st);
 		return -1;
 	}
 
-	/* Inspect ATF-owned EMI remap register (DO NOT call unverified SMC!) */
+	/* Inspect ATF-owned EMI remap registers (DO NOT call unverified SMC!) */
 	st->emi_remap_val = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MCU_EMI);
 	st->emi_lock_val  = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_EMI_LOCK);
-	darwin_say("connsys: mt6899: [3] HOST_CSR EMI_REMAP=0x%08x (expect 0x%05x) LOCK=0x%08x "
-	    "[SMC opid=%u base_id=UNRESOLVED]\n",
-	    st->emi_remap_val, (uint32_t)(KLEE_CONSYS_EMI_PA >> 16), st->emi_lock_val,
-	    KLEE_SMC_CONNSYS_EMI_SET_REMAP_OPID);
-	if ((st->emi_remap_val & 0xFFFFFu) != (uint32_t)(KLEE_CONSYS_EMI_PA >> 16)) {
-		darwin_say("connsys: mt6899: [3] EMI_REMAP mismatch (0x%05x != 0x%05x); refusing to proceed\n",
-		    st->emi_remap_val & 0xFFFFFu, (uint32_t)(KLEE_CONSYS_EMI_PA >> 16));
-		return -13;
+	{
+		uint32_t expect_mcu_remap = (uint32_t)((KLEE_CONSYS_EMI_PA >> 16) & KLEE_EMI_REMAP_MASK);
+		uint32_t md_remap = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MD_SHARE_EMI);
+		uint32_t gps_remap = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_GPS_EMI);
+		uint32_t remap_mode = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MODE_SWITCH);
+
+		darwin_say("connsys: mt6899: [3] HOST_CSR EMI_REMAP=0x%08x (expect 0x%05x) "
+		    "MD=0x%08x GPS=0x%08x LOCK=0x%08x MODE=0x%08x [SMC 0x%llx opid=%u]\n",
+		    st->emi_remap_val, expect_mcu_remap, md_remap, gps_remap,
+		    st->emi_lock_val, remap_mode,
+		    (unsigned long long)KLEE_MTK_SIP_KERNEL_CONNSYS_CTRL,
+		    KLEE_SMC_CONNSYS_EMI_SET_REMAP_OPID);
+
+		if ((st->emi_remap_val & KLEE_EMI_REMAP_MASK) != expect_mcu_remap) {
+			uint32_t smc_remap = 0u, direct_remap = 0u;
+			bool smc_remap_en = PE_parse_boot_argn(KLEE_CONNSYS_SMC_REMAP_BOOT_ARG,
+			    &smc_remap, sizeof(smc_remap)) && (smc_remap == 1u);
+			bool direct_remap_en = PE_parse_boot_argn(KLEE_CONNSYS_DIRECT_REMAP_BOOT_ARG,
+			    &direct_remap, sizeof(direct_remap)) && (direct_remap == 1u);
+
+			if (smc_remap_en) {
+				uint64_t t_smc = now_us();
+				int64_t sret = klee_connsys_smc_emi_remap();
+				__asm__ volatile("dmb sy\n\tdsb sy" ::: "memory");
+				uint32_t rb_mcu = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MCU_EMI);
+				uint32_t rb_md  = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MD_SHARE_EMI);
+				uint32_t rb_gps = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_GPS_EMI);
+				uint32_t rb_lck = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_EMI_LOCK);
+				uint32_t rb_mod = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MODE_SWITCH);
+				uint32_t rb_wf  = klee_c_rd32(st->bus_cr, KLEE_BUS_CR_REMAP_WF_PERI) & KLEE_EMI_REMAP_MASK;
+				uint32_t rb_bt  = klee_c_rd32(st->bus_cr, KLEE_BUS_CR_REMAP_BT_PERI) & KLEE_EMI_REMAP_MASK;
+				uint32_t rb_gpp = klee_c_rd32(st->bus_cr, KLEE_BUS_CR_REMAP_GPS_PERI) & KLEE_EMI_REMAP_MASK;
+				uint32_t rb_scp = klee_c_rd32(st->bus_cr, KLEE_BUS_CR_SCPSYS_SRAM_BASE) & KLEE_EMI_REMAP_MASK;
+				bool mcu_ok = (rb_mcu & KLEE_EMI_REMAP_MASK) == expect_mcu_remap;
+				bool peri_ok = (rb_wf == 0x1000u && rb_bt == 0x1100u &&
+				    rb_gpp == 0x1C00u && rb_scp == 0x1CA0u);
+
+				st->emi_remap_val = rb_mcu;
+				st->emi_lock_val  = rb_lck;
+				darwin_say("connsys: mt6899: [3] SMC(0x%llx, %u) ret=%lld dt=%lluus "
+				    "mcu=0x%08x md=0x%08x gps=0x%08x lock=0x%08x mode=0x%08x "
+				    "peri=0x%04x/0x%04x/0x%04x/0x%04x\n",
+				    (unsigned long long)KLEE_MTK_SIP_KERNEL_CONNSYS_CTRL,
+				    KLEE_SMC_CONNSYS_EMI_SET_REMAP_OPID,
+				    (long long)sret, (unsigned long long)(now_us() - t_smc),
+				    rb_mcu, rb_md, rb_gps, rb_lck, rb_mod,
+				    rb_wf, rb_bt, rb_gpp, rb_scp);
+				if (sret != 0 || (!mcu_ok && !peri_ok)) {
+					darwin_say("connsys: mt6899: [3] SMC EMI_REMAP FAILED "
+					    "(ret=%lld mcu=0x%05x expect=0x%05x peri_ok=%d); rolling back\n",
+					    (long long)sret, rb_mcu & KLEE_EMI_REMAP_MASK, expect_mcu_remap,
+					    peri_ok ? 1 : 0);
+					klee_connsys_dump_diag(st, "emi-remap-smc-fail");
+					klee_connsys_power_rollback(st);
+					return -13;
+				}
+				darwin_say("connsys: mt6899: [3] SMC EMI_REMAP OK (%s)\n",
+				    mcu_ok ? "HOST_CSR match" : "BUS_CR peri match; HOST_CSR TZ-RAZ");
+			} else if (!direct_remap_en || st->emi_lock_val != 0u) {
+				darwin_say("connsys: mt6899: [3] EMI_REMAP mismatch (0x%05x != 0x%05x, "
+				    "direct_remap=%u lock=0x%08x); dumping diagnostics and rolling back\n",
+				    st->emi_remap_val & KLEE_EMI_REMAP_MASK, expect_mcu_remap,
+				    direct_remap_en ? 1u : 0u, st->emi_lock_val);
+				klee_connsys_dump_diag(st, "emi-remap-mismatch");
+				klee_connsys_power_rollback(st);
+				return -13;
+			}
+
+			if (smc_remap_en) {
+				/* already handled and verified above */
+			} else {
+			/* Direct AP write experiment (klee_connsys_direct_remap=1, EMI_REMAP_LOCK==0) */
+			uint32_t orig_mcu_remap = st->emi_remap_val;
+			uint32_t rb_mcu_remap;
+
+			klee_c_rmw32(st->host_csr, KLEE_HOST_CSR_REMAP_MCU_EMI,
+			    KLEE_EMI_REMAP_MASK, expect_mcu_remap);
+			__asm__ volatile("dmb sy\n\tdsb sy" ::: "memory");
+			rb_mcu_remap = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_MCU_EMI);
+			st->emi_remap_val = rb_mcu_remap;
+
+			if ((rb_mcu_remap & KLEE_EMI_REMAP_MASK) != expect_mcu_remap) {
+				if (orig_mcu_remap != 0u) {
+					klee_c_wr32(st->host_csr, KLEE_HOST_CSR_REMAP_MCU_EMI, orig_mcu_remap);
+					__asm__ volatile("dmb sy\n\tdsb sy" ::: "memory");
+				}
+				darwin_say("connsys: mt6899: [3] direct EMI_REMAP write FAILED "
+				    "(orig=0x%08x wrote=0x%05x readback=0x%08x lock=0x%08x mode=0x%08x%s); "
+				    "dumping diagnostics and rolling back\n",
+				    orig_mcu_remap, expect_mcu_remap, rb_mcu_remap,
+				    st->emi_lock_val, remap_mode,
+				    (orig_mcu_remap != 0u) ? " restored" : "");
+				klee_connsys_dump_diag(st, "emi-remap-direct-fail");
+				klee_connsys_power_rollback(st);
+				return -13;
+			}
+
+			darwin_say("connsys: mt6899: [3] direct EMI_REMAP write OK "
+			    "(0x%08x -> 0x%08x)\n", orig_mcu_remap, rb_mcu_remap);
+
+			/* Match stock mt6899_pos_gen.c:534-538 (+ mt6899_pos.c:56-57 shift=16):
+			 * set GPS_EMI_REMAP (HOST_CSR + 0x360) when gps_emi_base_addr is known. */
+			{
+				uint32_t expect_gps_remap =
+				    (uint32_t)((KLEE_GPS_EMI_PA >> 16) & KLEE_EMI_REMAP_MASK);
+				if ((gps_remap & KLEE_EMI_REMAP_MASK) != expect_gps_remap) {
+					uint32_t rb_gps_remap;
+
+					klee_c_rmw32(st->host_csr, KLEE_HOST_CSR_REMAP_GPS_EMI,
+					    KLEE_EMI_REMAP_MASK, expect_gps_remap);
+					__asm__ volatile("dmb sy\n\tdsb sy" ::: "memory");
+					rb_gps_remap = klee_c_rd32(st->host_csr, KLEE_HOST_CSR_REMAP_GPS_EMI);
+					if ((rb_gps_remap & KLEE_EMI_REMAP_MASK) != expect_gps_remap) {
+						if (gps_remap != 0u) {
+							klee_c_wr32(st->host_csr, KLEE_HOST_CSR_REMAP_GPS_EMI, gps_remap);
+							__asm__ volatile("dmb sy\n\tdsb sy" ::: "memory");
+						}
+						darwin_say("connsys: mt6899: [3] direct GPS_EMI_REMAP write mismatch "
+						    "(orig=0x%08x wrote=0x%05x readback=0x%08x%s)\n",
+						    gps_remap, expect_gps_remap, rb_gps_remap,
+						    (gps_remap != 0u) ? " restored" : "");
+					} else {
+						darwin_say("connsys: mt6899: [3] direct GPS_EMI_REMAP write OK "
+						    "(0x%08x -> 0x%08x)\n", gps_remap, rb_gps_remap);
+					}
+				}
+			}
+			} /* end direct_remap_en */
+		}
 	}
 
-	/* PERI remaps remain in CONN_BUS_CR (MT6899 values!) */
+	/* 1. PERI remaps remain in CONN_BUS_CR (MT6899 values!) */
 	klee_c_rmw32(st->bus_cr, KLEE_BUS_CR_REMAP_WF_PERI,    0x000FFFFFu, 0x00001000u);
 	klee_c_rmw32(st->bus_cr, KLEE_BUS_CR_REMAP_BT_PERI,    0x000FFFFFu, 0x00001100u);
 	klee_c_rmw32(st->bus_cr, KLEE_BUS_CR_REMAP_GPS_PERI,   0x000FFFFFu, 0x00001C00u);
 	klee_c_rmw32(st->bus_cr, KLEE_BUS_CR_SCPSYS_SRAM_BASE, 0x000FFFFFu, 0x00001CA0u);
 
-	/* D-die SYSRAM zero + EMI path + Efuse + RGU sleep ctl (mt6899_pos_gen.c:553-637) */
+	/* 2. D-die SYSRAM zero + EMI path + Efuse + RGU sleep ctl (mt6899_pos_gen.c:553-637) */
 	klee_c_rmw32(st->bus_cr_on, KLEE_BUS_CR_ON_CKSYS_CK_CTRL, 0x3u, 0x3u);
 	for (uint32_t ofs = 0; ofs < KLEE_CONN_INFRA_SYSRAM_SIZE; ofs += 4u) {
 		klee_c_wr32(st->sysram, ofs, 0u);
@@ -818,10 +1359,8 @@ klee_connsys_step3_ddie_adie(struct klee_connsys_state *st,
 	klee_c_wr32(st->rgu_on, KLEE_RGU_CO_EXT_MEM_HWCTL_PDN, 0u);
 	klee_c_wr32(st->rgu_on, KLEE_RGU_CO_EXT_MEM_HWCTL_SLP, 1u);
 	klee_c_rmw32(st->rgu_on, KLEE_RGU_CONN_INFRA_OFF_TOP_PWR_CTL, 0xFFFF0040u, 0x494E0000u);
-	klee_c_rmw32(st->rgu_on, KLEE_RGU_BGFYS_ON_TOP_PWR_CTL,       0xFFFF0040u, 0x42540000u);
-	klee_c_rmw32(st->rgu_on, KLEE_RGU_WFSYS_ON_TOP_PWR_CTL,       0xFFFF0040u, 0x57460000u);
 
-	/* WT_SLP 11-reg MT6637 routing table (mt6899_pos_gen.c:640-670) */
+	/* 3. WT_SLP 11-reg MT6637 routing table (mt6899_pos_gen.c:640-670) */
 	klee_c_rmw32(st->wt_slp, KLEE_WT_SLP_WB_WF_CK_ADDR,     0x0FFF0FFFu, 0x0AF40A04u);
 	klee_c_rmw32(st->wt_slp, KLEE_WT_SLP_WB_WF_WAKE_ADDR,   0x0FFF0FFFu, 0x00A00090u);
 	klee_c_rmw32(st->wt_slp, KLEE_WT_SLP_WB_WF_ZPS_ADDR,    0x0FFF0FFFu, 0x009C008Cu);
@@ -834,61 +1373,19 @@ klee_connsys_step3_ddie_adie(struct klee_connsys_state *st,
 	klee_c_rmw32(st->wt_slp, KLEE_WT_SLP_WB_GPS_RFBUF_ADR,  0x00000FFFu, 0x000000FCu);
 	klee_c_rmw32(st->wt_slp, KLEE_WT_SLP_WB_GPS_L5_EN_ADDR, 0x00000FFFu, 0x000000F8u);
 
-	/* Subsys PLL 26M initial (mt6899_pos_gen.c:1671-1689) */
-	klee_c_rmw32(st->afe_ctl, KLEE_AFE_RG_PLL_STB_TIME, 0x7FFF7FFFu, 0x03140521u);
-	klee_c_rmw32(st->afe_ctl, KLEE_AFE_RG_DIG_EN_02,    0x000300CFu, 0x00030047u);
-	klee_c_rmw32(st->afe_ctl, KLEE_AFE_RG_DIG_TOP_01,   0x00078000u, 0x00068000u);
-
-	/* EMI DDR_EN timeout, bus DCM, security & MT6899 bus timeouts (mt6899_pos_gen.c:1921-1999) */
-	klee_c_set32(st->conn_cfg, KLEE_CONN_CFG_EMI_CTL_0, (1u << 18));
-	klee_c_rmw32(st->conn_cfg, KLEE_CONN_CFG_EMI_CTL_0, 0x00007FF0u, 0x00003FF0u);
-	klee_c_set32(st->conn_cfg, KLEE_CONN_CFG_EMI_CTL_0, (1u << 15));
-
-	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_OFF_DCM_CTL_1, (1u << 14) | (1u << 16));
-	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_VON_DCM_CTL_1, (1u << 14) | (1u << 16));
-	klee_c_rmw32(st->bus_cr, KLEE_BUS_CR_LIGHT_SECURITY_CTRL, 0x00000C63u, 0x00000C63u);
-
-	klee_c_rmw32(st->bus_cr,    KLEE_BUS_CR_OFF_TIMEOUT_CTRL,    0x7F8u, 0x268u);
-	klee_c_set32(st->bus_cr,    KLEE_BUS_CR_OFF_TIMEOUT_CTRL,    1u);
-	klee_c_rmw32(st->bus_cr_on, KLEE_BUS_CR_ON_ON_TIMEOUT_CTRL,  0x7F8u, 0x188u);
-	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_ON_TIMEOUT_CTRL,  1u);
-	klee_c_rmw32(st->bus_cr_on, KLEE_BUS_CR_ON_VON_TIMEOUT_CTRL, 0x7F8u, 0x010u);
-	klee_c_set32(st->bus_cr_on, KLEE_BUS_CR_ON_VON_TIMEOUT_CTRL, 1u);
-
-	klee_c_set32(st->off_dbg, 0x000u, (1u << 9));
-	klee_c_rmw32(st->off_dbg, 0x000u, 0xFFFF0000u, 0x11DF0000u);
-	klee_c_set32(st->off_dbg, 0x000u, (1u << 2) | (1u << 3) | (1u << 4));
-	klee_c_clr32(st->off_dbg, 0x000u, (1u << 9));
-
-	/* Clocks + CMDBT download (NO dsleep entry yet so WFSYS can access directly) */
-	klee_c_set32(st->clkgen, KLEE_CLKGEN_BPLL_DIV_1, 1u);
-	klee_c_set32(st->clkgen, KLEE_CLKGEN_BPLL_DIV_2, 1u);
-	klee_c_set32(st->clkgen, KLEE_CLKGEN_WPLL_DIV_1, 1u);
-	klee_c_set32(st->clkgen, KLEE_CLKGEN_WPLL_DIV_2, 1u);
-	klee_c_clr32(st->clkgen, KLEE_CLKGEN_RFSPI_CK_CTRL, (1u << 7));
-	klee_c_set32(st->clkgen, KLEE_CLKGEN_RFSPI_CK_CTRL, (1u << 6) | (1u << 4));
-	klee_c_set32(st->host_csr, KLEE_HOST_CSR_SLP_CNT_CTL, (1u << 31) | 1u);
-	klee_c_wr32(st->clkgen, KLEE_CLKGEN_COEX_0_SET, 0xFFFFFFFFu);
-	klee_c_rmw32(st->clkgen, KLEE_CLKGEN_COEX_1_SET, 0xFFFFu, 0xFFFFu);
-	klee_c_clr32(st->clkgen, KLEE_CLKGEN_BUS, 1u);
-
-	klee_c_wr32(st->conn_cfg, KLEE_CONN_CFG_CMDBT_FETCH_START_ADDR0, 0x18050200u);
-	for (uint32_t i = 0; i < 1024u; i++) {
-		klee_c_wr32(st->sysram, i * 4u, g_klee_cmdbt_mt6899[i]);
-	}
-	st->d_die_ready = true;
-	darwin_say("connsys: mt6899: [3] D-die init + CMDBT(4KiB) done (efuse=0x%08x)\n", d_efuse);
-
-	/* Optional MT6899 PMIF regulator hook for VRFIO18 / VCN13 */
+	/* 4. Optional MT6899 PMIF regulator hook for VRFIO18 / VCN13 + A-die detect */
 	if (hooks != NULL && hooks->pmic_enable_adie != NULL) {
 		if (hooks->pmic_enable_adie() != 0) {
 			darwin_say("connsys: mt6899: [3] PMIC A-die enable hook failed\n");
+			klee_connsys_dump_diag(st, "pmic-hook-fail");
+			klee_connsys_power_rollback(st);
 			return -1;
 		}
 	} else {
 		darwin_say("connsys: mt6899: [3] NOTE: no MT6899 PMIC hook supplied (assuming VRFIO18/VCN13 already up)\n");
 	}
 	st->is_52m = (hooks != NULL && hooks->is_52m_co_clock != NULL) ? hooks->is_52m_co_clock() : false;
+	klee_c_wr32(st->sysram, KLEE_CONN_SW_CR_CLOCK_TYPE_OFS, st->is_52m ? 2u : 1u);
 
 	/* Pinmux GPIO24/25 + IOCFG_RT (mt6899_pos_gen.c:150-190) */
 	klee_c_rmw32(st->gpio, KLEE_GPIO_MODE24, 0x77777777u, 0x11111111u);
@@ -940,18 +1437,43 @@ klee_connsys_step3_ddie_adie(struct klee_connsys_state *st,
 	    KLEE_GPIO_CONN_WF_CTRL2_MODE_MASK, KLEE_GPIO_CONN_WF_CTRL2_MODE_CONN);
 
 	st->adie_id = adie_id;
-	if ((adie_id & KLEE_ADIE_CHIPID_MT6637_MASK) == KLEE_ADIE_CHIPID_MT6637) {
-		klee_c_wr32(st->sysram, KLEE_CONN_SW_CR_ADIE_ID_OFS, adie_id);
-		st->adie_ready = true;
-		darwin_say("connsys: mt6899: [3] MT6637 A-die CHIP_ID=0x%08x (%s) MATCH!\n",
-		    adie_id,
-		    (adie_id == KLEE_ADIE_CHIPID_MT6637_E1) ? "E1" :
-		    (adie_id == KLEE_ADIE_CHIPID_MT6637_E2) ? "E2" : "unknown-rev");
-		return 0;
+	if ((adie_id & KLEE_ADIE_CHIPID_MT6637_MASK) != KLEE_ADIE_CHIPID_MT6637) {
+		darwin_say("connsys: mt6899: [3] A-die CHIP_ID failed: 0x%08x "
+		    "(ck=%d[0x%08x] sema=%d spi1=%d spi2=%d sta=0x%08x "
+		    "sema_own=0x%08x/0x%08x/0x%08x/0x%08x)\n",
+		    adie_id, ck_ok ? 1 : 0, ck_sta, sema_ok ? 1 : 0,
+		    spi1_ok ? 1 : 0, spi2_ok ? 1 : 0, spi_sta,
+		    klee_c_rd32(st->sema, KLEE_SEMA_OWN_BY_M0_STA_REP_1),
+		    klee_c_rd32(st->sema, KLEE_SEMA_OWN_BY_M1_STA_REP_1),
+		    klee_c_rd32(st->sema, KLEE_SEMA_OWN_BY_M2_STA_REP_1),
+		    klee_c_rd32(st->sema, KLEE_SEMA_OWN_BY_M3_STA_REP_1));
+		klee_connsys_dump_diag(st, "adie-id-fail");
+		klee_connsys_power_rollback(st);
+		return -1;
 	}
-	darwin_say("connsys: mt6899: [3] A-die CHIP_ID failed: 0x%08x (ck=%d sema=%d spi1=%d spi2=%d sta=0x%08x)\n",
-	    adie_id, ck_ok ? 1 : 0, sema_ok ? 1 : 0, spi1_ok ? 1 : 0, spi2_ok ? 1 : 0, spi_sta);
-	return -1;
+	klee_c_wr32(st->sysram, KLEE_CONN_SW_CR_ADIE_ID_OFS, adie_id);
+	st->adie_ready = true;
+	darwin_say("connsys: mt6899: [3] MT6637 A-die CHIP_ID=0x%08x (%s) MATCH (efuse=0x%08x)\n",
+	    adie_id,
+	    (adie_id == KLEE_ADIE_CHIPID_MT6637_E1) ? "E1" :
+	    (adie_id == KLEE_ADIE_CHIPID_MT6637_E2) ? "E2" : "unknown-rev",
+	    d_efuse);
+
+	/* 5. Subsys PLL 26M initial (mt6899_pos_gen.c:1601-1616) */
+	klee_c_rmw32(st->afe_ctl, KLEE_AFE_RG_PLL_STB_TIME, 0x7FFF7FFFu, 0x03140521u);
+	klee_c_rmw32(st->afe_ctl, KLEE_AFE_RG_DIG_EN_02,    0x000300CFu, 0x00030047u);
+	klee_c_rmw32(st->afe_ctl, KLEE_AFE_RG_DIG_TOP_01,   0x00078000u, 0x00068000u);
+
+	/* 6. Low-power settings (OSC/RC/VS2, bus TO, SPI_MCU_RECORD_CTL, CMDBT, PWRCTRL0[6|0]) */
+	klee_connsys_low_power_setting(st);
+
+	/* 7. Wakeup conn_infra + verify IP_VERSION + poll PWRCTRL1[16] (CONN_INFRA_RDY) */
+	if (klee_connsys_wakeup_and_verify(st) != 0) {
+		klee_connsys_power_rollback(st);
+		return -1;
+	}
+	st->d_die_ready = true;
+	return 0;
 }
 
 int

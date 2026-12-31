@@ -864,6 +864,8 @@ static void
 mt6899_cpufreq_probe(void)
 {
 	static const uint64_t bases[3] = { 0x0c0dd360ULL, 0x0c0dd480ULL, 0x0c0dd5a0ULL };
+	/* Conservative stock LUT frequencies verified live on boot36 (strictly <= opp0 2200/3200/3400 MHz). */
+	static const uint32_t stock_khz[3] = { 2200000u, 2800000u, 3200000u };
 	uint32_t mode = 0;
 
 	if (!PE_parse_boot_argn("mtk_cpufreq", &mode, sizeof(mode)) || mode == 0) {
@@ -887,6 +889,18 @@ mt6899_cpufreq_probe(void)
 		tell("mtk-cpufreq: d%u @ %#llx en=%#x perf=%u hw=%#x lat=%u lut0..7=%x %x %x %x %x %x %x %x\n",
 		    d, (unsigned long long)bases[d], en, perf, hw, lat,
 		    lut[0], lut[1], lut[2], lut[3], lut[4], lut[5], lut[6], lut[7]);
+		/* mtk_cpufreq=2: request safe stock LUT frequency via REG_FREQ_PERF_STATE (0x88). */
+		if (mode >= 2u && (hw & 0x3u) == 0x3u && perf < stock_khz[d]) {
+			uint32_t after;
+			if ((en & 0x1u) == 0u) {
+				*(volatile uint32_t *)(base + 0x84) = 0x1u;
+			}
+			*(volatile uint32_t *)(base + 0x88) = stock_khz[d];
+			__asm__ volatile("dsb sy" ::: "memory");
+			after = *(volatile uint32_t *)(base + 0x88);
+			tell("mtk-cpufreq: d%u boost %u -> %u kHz (readback=%u en=%#x)\n",
+			    d, perf, stock_khz[d], after, *(volatile uint32_t *)(base + 0x84));
+		}
 	}
 }
 
@@ -894,9 +908,10 @@ void
 darwin_cpufreq_init(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
+	const struct darwin_board *board = darwin_board();
 	uint32_t enabled = 0, cores[CPUFREQ_GROUPS] = { 0 }, before, here;
 
-	if (darwin_board()->soc != NULL && strcmp(darwin_board()->soc, "mt6899") == 0) {
+	if (board != NULL && board->soc != NULL && strcmp(board->soc, "mt6899") == 0) {
 		mt6899_cpufreq_probe();
 	}
 	darwin_cpuload_start();

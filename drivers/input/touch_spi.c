@@ -1316,6 +1316,45 @@ static union {
 static int16_t mtk_thp_base[MTK_THP_WORDS];
 static int32_t mtk_thp_sum[MTK_THP_WORDS];
 static int16_t mtk_thp_diff[MTK_THP_NODES];
+static uint8_t mtk_thp_tail[1024];
+
+static void
+mtk_thp_dump(const char *tag, const int16_t *w, uint32_t words)
+{
+	for (uint32_t i = 0; i < words; i += 16U) {
+		char line[200];
+		int n = snprintf(line, sizeof(line), "touch: mt6899: %s +%u:", tag, i * 2U);
+
+		for (uint32_t j = 0; j < 16U && i + j < words; j++) {
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " %04x", (uint16_t)w[i + j]);
+		}
+		printf("%s\n", line);
+	}
+}
+
+static void
+mtk_thp_dump_map(uint32_t id)
+{
+	for (uint32_t px = 0; px < MTK_THP_X_NUM; px++) {
+		char row[MTK_THP_Y_NUM + 1];
+
+		for (uint32_t py = 0; py < MTK_THP_Y_NUM; py++) {
+			int32_t d = (int32_t)mtk_thp_diff[px * MTK_THP_Y_NUM + py];
+			int32_t a = d < 0 ? -d : d;
+
+			if (a < 24) {
+				row[py] = '.';
+			} else {
+				uint32_t lv = (uint32_t)a / 64U;
+				const char *digits = d < 0 ? "0123456789abcdef" : "0123456789ABCDEF";
+
+				row[py] = digits[lv > 15U ? 15U : lv];
+			}
+		}
+		row[MTK_THP_Y_NUM] = '\0';
+		printf("touch: mt6899: diag map#%u x=%u |%s|\n", id, px, row);
+	}
+}
 
 static uint16_t
 mtk_le16(const uint8_t *p)
@@ -1636,10 +1675,12 @@ mt6899_touch_thread(__unused void *parameter, __unused wait_result_t result)
 	panel_x = 1268U;
 	panel_y = 2756U;
 	uint32_t base_frames = 0, mat_start = 64U, idle_frames = 0, peak_logs = 0;
-	uint32_t ask_thresh = 0;
+	uint32_t ask_thresh = 0, diag = 0, diag_events = 0, diag_maps = 0, diag_dumps = 0;
+	int32_t diag_prev_abs = 0;
 	uint16_t last_seq = 0xFFFFU;
 	bool was_down = false;
 
+	(void)PE_parse_boot_argn("touch_diag", &diag, sizeof(diag));
 	if (PE_parse_boot_argn("touch_thresh", &ask_thresh, sizeof(ask_thresh)) && ask_thresh >= 60U && ask_thresh <= 2000U) {
 		mtk_thp_thresh = (int32_t)ask_thresh;
 	} else {
@@ -1654,6 +1695,11 @@ mt6899_touch_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned tick = 1; touch_begin(); tick++) {
 		bool irq_low = !mtk_gpio_get(MTK_PIN_TS_INT);
 
+		if (diag && (tick % 512U) == 0U) {
+			printf("touch: mt6899: diag tick=%u polls=%u reports=%u last_seq=%u irq=%u mat=%u thresh=%d\n",
+			    tick, seen.polls, seen.reports, (unsigned)last_seq, irq_low ? 1U : 0U, mat_start,
+			    (int)mtk_thp_thresh);
+		}
 		if (irq_low || any_down() || (tick % 4U == 0U)) {
 			uint16_t seq = 0;
 
@@ -1688,6 +1734,28 @@ mt6899_touch_thread(__unused void *parameter, __unused wait_result_t result)
 							mat_start = (uint32_t)((int32_t)mat_start + mtk_thp_mat_off);
 						}
 						printf("touch: mt6899: THP ready (seq=%u), tap 1.top-left 2.center 3.bot-right\n", seq);
+						if (diag) {
+							char hl[256];
+							int n = snprintf(hl, sizeof(hl),
+							    "touch: mt6899: diag hdr magic=%#x seq=%u ck=%#x len_w=%#x len_inv=%#x w0..23:",
+							    (unsigned)mtk_le16(mtk_thp_buf.b), (unsigned)seq,
+							    (unsigned)mtk_le16(mtk_thp_buf.b + 4),
+							    (unsigned)mtk_le32(mtk_thp_buf.b + 8),
+							    (unsigned)mtk_le32(mtk_thp_buf.b + 16));
+
+							for (uint32_t i = 0; i < 24U; i++) {
+								n += snprintf(hl + n, sizeof(hl) - (size_t)n, " %04x",
+								    (uint16_t)mtk_thp_buf.w[i]);
+							}
+							printf("%s\n", hl);
+							mtk_thp_dump("raw0", mtk_thp_buf.w, MTK_THP_WORDS);
+							if (mtk_le32(mtk_thp_buf.b + 8) == 0x0509U &&
+							    mtk_nvt_read_buf(MTK_NVT_THP_BUF_ADDR + MTK_THP_FRAME_BYTES,
+							    mtk_thp_tail, sizeof(mtk_thp_tail))) {
+								mtk_thp_dump("raw0t", (const int16_t *)(const void *)mtk_thp_tail,
+								    sizeof(mtk_thp_tail) / 2U);
+							}
+						}
 					}
 				} else {
 					struct touch_frame frame;
@@ -1695,6 +1763,48 @@ mt6899_touch_thread(__unused void *parameter, __unused wait_result_t result)
 					uint32_t peak_word = 0;
 
 					mtk_thp_track(mtk_thp_buf.w, mat_start, &frame, &peak_val, &peak_word);
+					if (diag) {
+						int32_t dmax = 0, dmin = 0;
+						uint32_t wmax = 0, wmin = 0;
+
+						for (uint32_t i = 0; i < MTK_THP_NODES; i++) {
+							int32_t d = (int32_t)mtk_thp_diff[i];
+
+							if (d > dmax) {
+								dmax = d;
+								wmax = i;
+							}
+							if (d < dmin) {
+								dmin = d;
+								wmin = i;
+							}
+						}
+						int32_t amax = dmax > -dmin ? dmax : -dmin;
+
+						if (amax >= 60 && (diag_prev_abs < 60 || diag_events < 24U)) {
+							diag_events++;
+							printf("touch: mt6899: diag peak#%u seq=%u pos=%d node=(%u,%u) neg=%d node=(%u,%u) active=%#x\n",
+							    diag_events, (unsigned)seq, (int)dmax,
+							    wmax / MTK_THP_Y_NUM, wmax % MTK_THP_Y_NUM, (int)dmin,
+							    wmin / MTK_THP_Y_NUM, wmin % MTK_THP_Y_NUM, (unsigned)frame.active);
+						}
+						if (amax >= 120 && diag_prev_abs < 120 && diag_maps < 3U) {
+							diag_maps++;
+							mtk_thp_dump_map(diag_maps);
+						}
+						if (amax >= 150 && diag_prev_abs < 150 && diag_dumps < 2U) {
+							diag_dumps++;
+							mtk_thp_dump(diag_dumps == 1U ? "rawE1" : "rawE2",
+							    mtk_thp_buf.w, MTK_THP_WORDS);
+							if (diag_dumps == 1U && mtk_le32(mtk_thp_buf.b + 8) == 0x0509U &&
+							    mtk_nvt_read_buf(MTK_NVT_THP_BUF_ADDR + MTK_THP_FRAME_BYTES,
+							    mtk_thp_tail, sizeof(mtk_thp_tail))) {
+								mtk_thp_dump("rawE1t", (const int16_t *)(const void *)mtk_thp_tail,
+								    sizeof(mtk_thp_tail) / 2U);
+							}
+						}
+						diag_prev_abs = amax;
+					}
 					if (frame.active != 0U && !was_down && peak_logs < 12U) {
 						uint32_t idx = peak_word - mat_start;
 						uint32_t gx = idx / MTK_THP_Y_NUM;
