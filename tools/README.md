@@ -41,6 +41,11 @@ first lines; `make` lists the common ones.
 | `apfs/` | APFS on this machine, from the kernel's own sources: `mkapfs.py` makes images, `apfs-tool` reads and checks them, `mksparse.py` makes the sparse images `/dev/rsp0` stands for; their tests (`run-tests.sh`). |
 | `qemu/` | Helpers for a kernel in QEMU: `screendump.sh` (a picture of its screen), `touch.py` (a touch through QMP). |
 | `qemu-init/` | The program that is `/sbin/launchd` of `qemu-root.sh`'s root: says what the kernel says of itself, then a shell whose commands try the rest of the kernel. |
+| `android-data-probe.py` | The disposable 64 MiB F2FS probe on Android Klee: validates the pinned-image extents, optionally seeds an APFS canary, and checks it again after a reboot. Pairs with `android-data-probe.c`, the on-device helper it pushes to `/data/local/tmp`. |
+| `android-data32.py` | Allocates and verifies the dedicated 32 GiB pinned APFS backing file on Android Klee (the store behind the extent-backed Data device) and reports its extents. |
+| `xnu-data-probe.py SERIAL` | One-shot native XNU validation of the 64 MiB probe image: revalidates the Android boot, enters fastboot, flashes `init_boot_a`, and sends the manifest over the XNU USB log connection. |
+| `xnu-data32.py SERIAL [--image ...]` | Sends the freshly verified 32 GiB Data lease to XNU before it mounts `/private/var`; with `--image`, flashes the committed boot image first and captures the console until SpringBoard runs on the APFS Data volume. |
+| `decode_progdumps.py` | Decodes the shader programs a boot's console log dumped with `metal_cachedump=1` (the `<<<PROGDUMP>>>` blocks) into cache files. |
 | `sapd/` | The App Store's SAP (Mescal) signer for the phone: the service's source and `build-ios.sh`, which cross-builds it on Linux with ipatool's engine and Unicorn and gathers the Apple files it reads. [sapd/README.md](sapd/README.md) |
 
 The tools need Python 3.12 or newer and git, nothing else. They are tested in `workbench/`

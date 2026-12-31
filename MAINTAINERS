@@ -313,6 +313,36 @@ D:	kernel/README.md
 D:	kernel/patches/README.md
 D:	Documentation/building.md
 
+KLEE (MT6899)
+F:	drivers/board/mt6899_audio.h
+F:	drivers/board/mt6899_backlight.h
+F:	drivers/board/mt6899_bt.h
+F:	drivers/board/mt6899_connsys.h
+F:	drivers/board/mt6899_connsys_probe.h
+F:	drivers/board/mt6899_gnss.h
+F:	drivers/board/mt6899_haptic.h
+F:	drivers/board/mt6899_mt6375_battery.h
+F:	drivers/board/mt6899_pmic.h
+F:	drivers/board/mt6899_scp_sensors.h
+F:	drivers/board/mt6899_thermal.h
+F:	drivers/board/mt6899_vcp_vdec.h
+F:	drivers/board/mt6899_wifi_soc7.h
+F:	drivers/board/mt6899_wireless_addrs.h
+F:	drivers/board/mtu3_usb.h
+F:	drivers/board/klee_usbmux.h
+F:	drivers/board/mali_mt6899.h
+F:	drivers/iokit/KleeGPU.cpp
+F:	drivers/iokit/KleeUSBMux.cpp
+F:	drivers/storage/ufs_data32.h
+F:	drivers/storage/ufs_data_probe.h
+F:	tools/android-data-probe.c
+F:	tools/android-data-probe.py
+F:	tools/android-data32.py
+F:	tools/decode_progdumps.py
+F:	tools/xnu-data-probe.py
+F:	tools/xnu-data32.py
+K:	klee_pmic=, klee_haptic=, klee_haptic_rst=, ufs_data_probe=, ufs_data32=, ufs_hs=, ufs_lanes=, ufs_boot_bench=, ufs_boot_bulk=, ufs_boost=
+
 LOADER
 F:	arch/arm64/boot/loader.c
 F:	arch/arm64/boot/efi.h
