@@ -12,15 +12,33 @@
 #define DATA32_VALIDATING 1u
 #define DATA32_READY 2u
 #define DATA32_FAILED 3u
+#define DATA32_VERIFY_OFF 0u
+#define DATA32_VERIFY_EDGES 1u
+#define DATA32_VERIFY_ALL 2u
 
+/*
+ * Write verification for the Data lease. Every write piece is read back from the medium through the
+ * native read path and compared with the bytes handed to the controller: the first and last block by
+ * default (ufs_verify=1), every block with ufs_verify=2, nothing with ufs_verify=0. After each
+ * SYNCHRONIZE CACHE the last block written before it is read back once more, which is the one check
+ * that the flush reached the flash. A mismatch is logged with both offsets and fails the write or the
+ * flush (EIO), never silent; nothing here changes what is written or where.
+ */
 struct data32_extent {
 	uint64_t logical, physical, length; /* bytes, all 4096 aligned */
 };
 static struct data32_extent data32_extents[UFSHC_DATA_MAX_WINDOWS];
 static uint8_t data32_manifest[DATA32_MAX];
 static uint32_t data32_received, data32_count, data32_userpart;
-static uint32_t data32_state;
+static uint32_t data32_state, data32_verify;
+static uint64_t data32_writes_checked, data32_flush_checks, data32_verify_failures;
 static LCK_MTX_DECLARE(data32_lock, &ufs_lck_grp);
+static LCK_MTX_DECLARE(data32_verify_lock, &ufs_lck_grp);
+static struct {
+	bool valid;
+	uint64_t physical;
+	uint8_t data[4096];
+} data32_canary;
 
 static bool
 ufs_data32_ready(void)
@@ -28,15 +46,47 @@ ufs_data32_ready(void)
 	return os_atomic_load(&data32_state, acquire) == DATA32_READY;
 }
 
+/* Read back the blocks just written (bounce is one page) and compare them with src. */
+static int
+ufs_data32_verify(uint8_t *bounce, uint64_t logical, uint64_t physical, const uint8_t *src, uint64_t len)
+{
+	unsigned blocks = (unsigned)(len / 4096);
+	int error = 0;
+
+	for (unsigned b = 0; b < blocks && error == 0; b++) {
+		if (data32_verify == DATA32_VERIFY_EDGES && b != 0 && b != blocks - 1) continue;
+		error = ufs_read_native(data32_userpart, physical + (uint64_t)b * 4096, bounce, 4096);
+		if (error == 0 && memcmp(bounce, src + (uint64_t)b * 4096, 4096) != 0) {
+			unsigned at = 0;
+			while (at < 4096 && bounce[at] == src[(uint64_t)b * 4096 + at]) at++;
+			os_atomic_add(&data32_verify_failures, 1ULL, relaxed);
+			darwin_say("ufs data32: write verify FAILED: logical %#llx physical %#llx block %u/%u byte %u has %02x want %02x\n",
+			    (unsigned long long)(logical + (uint64_t)b * 4096),
+			    (unsigned long long)(physical + (uint64_t)b * 4096), b, blocks, at,
+			    bounce[at], src[(uint64_t)b * 4096 + at]);
+			error = EIO;
+		}
+	}
+	if (error == 0) os_atomic_add(&data32_writes_checked, len, relaxed);
+	return error;
+}
+
 static int
 ufs_data32_transfer(bool write, uint64_t offset, uint8_t *buf, uint64_t len)
 {
+	uint8_t *bounce = NULL;
+	int error = 0;
+
 	if (offset > DATA32_BYTES || len > DATA32_BYTES - offset ||
 	    (write && ((offset | len) % 4096))) {
 		return EINVAL;
 	}
 	if (!ufs_native_on || ufs_closing || (write && !ufshc_can_write())) return ENXIO;
 	if (len == 0) return 0;
+	if (write && data32_verify != DATA32_VERIFY_OFF) {
+		bounce = kalloc_data(4096, Z_WAITOK);
+		if (bounce == NULL) return ENOMEM;
+	}
 	/* Locate the first logical extent and then walk only the pieces touched. */
 	uint32_t low = 0, high = data32_count;
 	while (low < high) {
@@ -46,20 +96,31 @@ ufs_data32_transfer(bool write, uint64_t offset, uint8_t *buf, uint64_t len)
 	}
 	for (uint32_t i = low; i < data32_count && len; i++) {
 		const struct data32_extent *e = &data32_extents[i];
-		if (offset < e->logical || offset >= e->logical + e->length) return EIO;
+		if (offset < e->logical || offset >= e->logical + e->length) { error = EIO; break; }
 		uint64_t within = offset - e->logical, take = MIN(e->length - within, len);
-		int error;
 		if (write) {
 			error = ufshc_write(ufs_lun[data32_userpart], ufs_lun_offset[data32_userpart] + e->physical + within, buf, take);
+			if (error == 0 && bounce != NULL) {
+				error = ufs_data32_verify(bounce, offset, e->physical + within, buf, take);
+			}
+			if (error == 0 && data32_verify != DATA32_VERIFY_OFF) {
+				/* The piece's last block is the one the next flush reads back from the flash. */
+				lck_mtx_lock(&data32_verify_lock);
+				data32_canary.valid = true;
+				data32_canary.physical = e->physical + within + take - 4096;
+				memcpy(data32_canary.data, buf + take - 4096, 4096);
+				lck_mtx_unlock(&data32_verify_lock);
+			}
 		} else {
 			error = ufs_read_native(data32_userpart, e->physical + within, buf, take);
 		}
-		if (error) return error;
+		if (error) break;
 		offset += take;
 		buf += take;
 		len -= take;
 	}
-	return len == 0 ? 0 : EIO;
+	if (bounce != NULL) kfree_data(bounce, 4096);
+	return error ? error : (len == 0 ? 0 : EIO);
 }
 
 static int
@@ -71,7 +132,58 @@ ufs_data32_io(bool write, uint64_t offset, uint8_t *buf, uint64_t len)
 static int
 ufs_data32_flush(void)
 {
-	return ufs_data32_ready() ? ufshc_flush(ufs_lun[data32_userpart]) : ENXIO;
+	uint8_t *want = NULL, *got = NULL;
+	uint64_t physical = 0;
+	bool check = false;
+	int error;
+
+	if (!ufs_data32_ready()) return ENXIO;
+	if (data32_verify != DATA32_VERIFY_OFF) {
+		want = kalloc_data(4096, Z_WAITOK);
+		got = kalloc_data(4096, Z_WAITOK);
+		if (want == NULL || got == NULL) {
+			if (want != NULL) kfree_data(want, 4096);
+			if (got != NULL) kfree_data(got, 4096);
+			return ENOMEM;
+		}
+		/* Take the canary before the flush: a write that lands after it belongs to the next flush. */
+		lck_mtx_lock(&data32_verify_lock);
+		if (data32_canary.valid) {
+			check = true;
+			physical = data32_canary.physical;
+			memcpy(want, data32_canary.data, 4096);
+			data32_canary.valid = false;
+		}
+		lck_mtx_unlock(&data32_verify_lock);
+	}
+	error = ufshc_flush(ufs_lun[data32_userpart]);
+	if (error != 0) {
+		if (check) {
+			/* The flush did not complete: keep the canary for the next one. */
+			lck_mtx_lock(&data32_verify_lock);
+			if (!data32_canary.valid) {
+				data32_canary.valid = true;
+				data32_canary.physical = physical;
+				memcpy(data32_canary.data, want, 4096);
+			}
+			lck_mtx_unlock(&data32_verify_lock);
+		}
+	} else if (check) {
+		error = ufs_read_native(data32_userpart, physical, got, 4096);
+		if (error == 0 && memcmp(want, got, 4096) != 0) {
+			unsigned at = 0;
+			while (at < 4096 && want[at] == got[at]) at++;
+			os_atomic_add(&data32_verify_failures, 1ULL, relaxed);
+			darwin_say("ufs data32: post-flush read-back FAILED: physical %#llx byte %u has %02x want %02x\n",
+			    (unsigned long long)(physical + at), at, got[at], want[at]);
+			error = EIO;
+		} else if (error == 0) {
+			os_atomic_add(&data32_flush_checks, 1, relaxed);
+		}
+	}
+	if (want != NULL) kfree_data(want, 4096);
+	if (got != NULL) kfree_data(got, 4096);
+	return error;
 }
 
 static int
@@ -123,9 +235,13 @@ ufs_data32_worker(__unused void *arg, __unused wait_result_t wr)
 	const uint8_t *m = data32_manifest;
 	uint32_t count = (uint32_t)ufs_data_le(m + 12, 4), part = ufs_entry("userdata"), devpart = ufs_entry("darwin_var");
 	uint64_t first = ufs_data_le(m + 16, 8), blocks = ufs_data_le(m + 24, 8), total = 0;
+	uint32_t verify = DATA32_VERIFY_EDGES;
 	struct ufshc_write_range *ranges = NULL;
 	const char *why = "userdata geometry or native driver";
 	int error;
+
+	(void)PE_parse_boot_argn("ufs_verify", &verify, sizeof(verify));
+	data32_verify = verify > DATA32_VERIFY_ALL ? DATA32_VERIFY_ALL : verify;
 
 	if (!ufs_ready || !ufs_standalone_mode || !ufs_native_on || ufshc_can_write() ||
 	    part >= ufs_parts || devpart >= ufs_parts || !(ufs_parts_tbl[devpart].flags & BLOCK_PART_DATA32) ||
@@ -176,7 +292,8 @@ ufs_data32_worker(__unused void *arg, __unused wait_result_t wr)
 	os_atomic_store(&data32_state, DATA32_READY, release);
 	lck_mtx_unlock(&data32_lock);
 	kfree_data(ranges, count * sizeof(*ranges));
-	darwin_say("ufs data32: verified 32 GiB APFS Data, %u extents, published /dev/ufs_darwin_var read-write\n", count);
+	darwin_say("ufs data32: verified 32 GiB APFS Data, %u extents, published /dev/ufs_darwin_var read-write (write verify %s)\n",
+	    count, data32_verify == DATA32_VERIFY_ALL ? "every block" : data32_verify == DATA32_VERIFY_EDGES ? "first+last block" : "off");
 	return;
 fail:
 	if (ranges) kfree_data(ranges, count * sizeof(*ranges));

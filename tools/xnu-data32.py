@@ -3,7 +3,9 @@
 import argparse
 import hashlib
 import importlib.util
+import json
 import lzma
+import os
 from pathlib import Path
 import re
 import socket
@@ -20,6 +22,38 @@ spec = importlib.util.spec_from_file_location('xnu_probe', HERE / 'xnu-data-prob
 xnu = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(xnu)
 require = android.require
+
+CANARY = '/data/local/tmp/hakios-data32-canary'
+CANARY_BYTES = 1 << 20
+
+
+def write_canary(serial, record):
+    """Put random bytes in Android's /data (F2FS on the same userdata partition) before the XNU boot."""
+    data = os.urandom(CANARY_BYTES)
+    subprocess.run(['adb', '-s', serial, 'exec-in', f'dd of={CANARY} bs=4096 conv=fsync'],
+                   input=data, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    android.shell(serial, 'sync')
+    digest = hashlib.sha256(data).hexdigest()
+    require(android.shell(serial, f'sha256sum {CANARY}').split()[0] == digest, 'Android canary readback differs')
+    require(android.inspect(serial) == record, 'Android mapping changed while writing the canary')
+    return {'path': CANARY, 'bytes': CANARY_BYTES, 'sha256': digest, 'boot_id': record['boot_id']}
+
+
+def check_canary(serial, sidecar):
+    """After the phone is back in Android: the canary written before the XNU boot is byte for byte the same."""
+    record = json.loads(sidecar.read_text())
+    require(android.shell(serial, 'id -u') == '0' and android.shell(serial, 'getprop ro.product.device') == 'klee',
+            'Expected rooted Klee')
+    require(android.shell(serial, 'getprop ro.boot.slot_suffix') == '_b' and
+            android.shell(serial, 'getprop sys.boot_completed') == '1', 'Expected fully booted Android slot B')
+    require(android.shell(serial, 'cat /proc/sys/kernel/random/boot_id') != record['boot_id'],
+            'The phone has not rebooted since the canary was written')
+    require(android.shell(serial, f'wc -c < {record["path"]}').strip() == str(record['bytes']),
+            'Android canary size changed')
+    digest = android.shell(serial, f'sha256sum {record["path"]}').split()[0]
+    require(digest == record['sha256'], 'Android canary content changed')
+    print(f'PASS: Android canary {record["path"]} intact after the XNU session '
+          f'({record["bytes"]} bytes, SHA-256 {digest})', flush=True)
 
 
 def current_manifest(serial):
@@ -100,7 +134,12 @@ def main():
     p.add_argument('--image', type=Path)
     p.add_argument('--payload', type=Path)
     p.add_argument('--log', type=Path)
+    p.add_argument('--check-canary', type=Path, metavar='SIDECAR',
+                   help='Check the Android /data canary recorded by an earlier flashing run')
     args = p.parse_args()
+    if args.check_canary:
+        check_canary(args.serial, args.check_canary)
+        return
     record, wire = current_manifest(args.serial)
     commitment = hashlib.sha256(wire).hexdigest()
     print('Fresh Data32 commitment:', commitment, flush=True)
@@ -118,6 +157,13 @@ def main():
     name, offset, length, _, _ = struct.unpack_from('<16sIIII', disk, 48)
     require(name.rstrip(b'\x00') == b'payload.lzma' and lzma.decompress(disk[offset:offset+length]) == binary, 'Image and payload differ')
     require(android.inspect(args.serial) == record, 'Android mapping or boot session changed before reboot')
+    canary = write_canary(args.serial, record)
+    canary_path = args.log.with_name(args.log.name + '.canary')
+    with canary_path.open('x') as out:
+        json.dump(canary, out, indent=2)
+        out.write('\n')
+    print(f'Android canary written ({canary["bytes"]} bytes, SHA-256 {canary["sha256"]}); '
+          f'after the XNU session check it with --check-canary {canary_path}', flush=True)
     subprocess.run(['adb', '-s', args.serial, 'reboot', 'bootloader'], check=True)
     xnu.wait_for_fastboot(args.serial)
     base = ['fastboot', '-s', args.serial]
