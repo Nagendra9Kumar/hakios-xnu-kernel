@@ -135,9 +135,9 @@ CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int
 CAMERA_SENSORS_MOST = 4         # (struct darwin_board's room)
 BOARD_SCHEMA = {
     '': {'name': (str, True), 'description': (str, True), 'soc': (str, True), 'features': ([str], True)},
-    'backlight': {'type': (('dcs', 'soft', 'none'), True), 'panel_mode': (('command', 'video'), False),
+    'backlight': {'type': (('dcs', 'soft', 'mtk', 'none'), True), 'panel_mode': (('command', 'video'), False),
                   'min': (int, False), 'max': (int, False), 'restore': (int, False), 'bytes': (int, False),
-                  'byte_order': (('msb-first', 'lsb-first'), False)},
+                  'byte_order': (('msb-first', 'lsb-first'), False), 'dsi': (int, False)},
     'thermal': {'floor_mhz': ([int], False)},
     'torch': {'flash': (int, True), 'alarm': (int, True)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
@@ -452,6 +452,7 @@ def status_text(name, board, soc):
          "the loader's fallback (the emulator)" if 'loader' in board else
          'no [loader] section: started by another loader, or not yet (Documentation/porting.md, step 3)')
     line('backlight', {'dcs': 'the panel takes MIPI DCS brightness (backlight=1 looks, backlight=2 writes)',
+                       'mtk': 'the panel takes MIPI DCS brightness through the MediaTek DSI (backlight=1 looks, backlight=2 writes)',
                        'soft': 'the picture is darkened in software',
                        'none': 'none'}.get(light.get('type'), 'no [backlight] section'))
     line('thermal', 'its floors are set (thermal=1 looks, thermal=2 limits)' if 'thermal' in board else
@@ -693,10 +694,10 @@ def load(problems=None):
         if not well_formed:
             continue
         light = data.get('backlight', {})
-        if light.get('type') == 'dcs':
+        if light.get('type') in ('dcs', 'mtk'):
             for key in ('panel_mode', 'min', 'max', 'bytes'):
                 if key not in light:
-                    problems.add(f'{rel} [backlight]', f'type "dcs" needs "{key}"')
+                    problems.add(f'{rel} [backlight]', f'type "{light["type"]}" needs "{key}"')
             if 'min' in light and 'max' in light and not light['min'] < light['max']:
                 problems.add(f'{rel} [backlight]', 'min must be below max')
             if light.get('bytes') not in (None, 1, 2):
@@ -706,11 +707,15 @@ def load(problems=None):
             if 'max' in light and light.get('bytes') in (1, 2) and light['max'] >= 1 << (8 * light['bytes']):
                 problems.add(f'{rel} [backlight]', f'max does not fit in {light["bytes"]} byte(s)')
             soft = '; until they are found, type "soft" works without them (Documentation/porting.md, step 1)'
-            for section in ('clocks', 'display'):
-                if section not in soc:
-                    problems.add(rel, f'backlight type "dcs" needs [{section}] in soc.dtsi{soft}')
-            if clocks_missing(soc):
-                problems.add(rel, f'backlight type "dcs" needs {clocks_missing(soc)} in [clocks] of soc.dtsi{soft}')
+            if light.get('type') == 'mtk':
+                if 'dsi' not in light:
+                    problems.add(f'{rel} [backlight]', 'type "mtk" needs "dsi" (the DSI controller\'s registers)')
+            else:
+                for section in ('clocks', 'display'):
+                    if section not in soc:
+                        problems.add(rel, f'backlight type "dcs" needs [{section}] in soc.dtsi{soft}')
+                if clocks_missing(soc):
+                    problems.add(rel, f'backlight type "dcs" needs {clocks_missing(soc)} in [clocks] of soc.dtsi{soft}')
         motor = data.get('haptic')
         if motor is not None:
             wires = [motor[key] for key in ('sda', 'scl', 'reset', 'interrupt')]
@@ -1021,6 +1026,7 @@ def table_text(socs, boards):
         tsens = (soc.get('thermal', {}).get('tsens', []) + [0] * TSENS_MAX)[:TSENS_MAX] if has_thermal else [0] * TSENS_MAX
         cpufreq = soc.get('cpufreq', {})
         dcs = light.get('type') == 'dcs'
+        mtk = light.get('type') == 'mtk'
         out += [
             '\t{',
             f'\t\t.name = {c_string(name)},',
@@ -1044,12 +1050,14 @@ def table_text(socs, boards):
             flip = board.get('screen', {}).get('flip_region', 0) if 'scanout_pipe' in d and 'ctl0' in d else 0
             out.append(f'\t\t.display = {{ .intf = {d["intf1"]:#010x}, .scanout_pipe = {d.get("scanout_pipe", 0):#010x}, '
                        f'.ctl0 = {d.get("ctl0", 0):#010x}, .scanout_flush_bit = {d.get("scanout_flush_bit", 0)}, .flip_region = {flip:#x} }},')
-        kind = {'dcs': 'DARWIN_BACKLIGHT_DCS', 'soft': 'DARWIN_BACKLIGHT_SOFT'}.get(light.get('type'), 'DARWIN_BACKLIGHT_NONE')
-        if dcs:
+        kind = {'dcs': 'DARWIN_BACKLIGHT_DCS', 'soft': 'DARWIN_BACKLIGHT_SOFT',
+                'mtk': 'DARWIN_BACKLIGHT_MTK'}.get(light.get('type'), 'DARWIN_BACKLIGHT_NONE')
+        if dcs or mtk:
             out += [
                 '\t\t.backlight = {',
                 f'\t\t\t.type = {kind}, .video_mode = {int(light["panel_mode"] == "video")}, .bytes = {light["bytes"]},',
-                f'\t\t\t.lsb_first = {int(light.get("byte_order") == "lsb-first")}, .dsi = {soc["display"]["dsi0"]:#010x},',
+                f'\t\t\t.lsb_first = {int(light.get("byte_order") == "lsb-first")}, '
+                f'.dsi = {soc["display"]["dsi0"] if dcs else light["dsi"]:#010x},',
                 f'\t\t\t.raw_min = {light["min"]}, .raw_max = {light["max"]}, .raw_restore = {light.get("restore", 0)},',
                 '\t\t},',
             ]
@@ -1644,7 +1652,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
     if light.get('panel'):
         out.comment(f'The panel: {light["panel"]}' + (f' ("{light["panel_name"]}")' if light.get('panel_name') else ''))
     out.node('backlight')
-    for key in ('type', 'panel_mode', 'min', 'max', 'restore', 'bytes', 'byte_order'):
+    for key in ('type', 'panel_mode', 'min', 'max', 'restore', 'bytes', 'byte_order', 'dsi'):
         if key in light:
             out.prop(boardfile.property_line(key, light[key]))
     out.end()

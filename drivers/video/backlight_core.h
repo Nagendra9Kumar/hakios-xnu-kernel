@@ -164,13 +164,13 @@ bl_lux_moved(uint32_t millilux, uint32_t reference_millilux)
 /*
  * One step of the light towards where it should be, `now` and `target` in 1024ths of a level: a
  * fraction of the way each step, quicker brightening than darkening (the eye minds a screen too
- * dark in a bright place more than the other way round), and at least an eighth of a level so that
- * the last of the way does not take long. At 20 steps a second, brightening is mostly done within
- * about a second, darkening within some four.
+ * dark in a bright place more than the other way round), and at least 41 thousandths of a level so
+ * that the last of the way does not take long. One step is a tick of bl_thread() (16 ms, 62.5 a
+ * second): brightening is mostly done within about half a second, darkening within some two.
  */
-#define BL_STEP_UP_DIV          4
-#define BL_STEP_DOWN_DIV        16
-#define BL_STEP_MIN             128
+#define BL_STEP_UP_DIV          12
+#define BL_STEP_DOWN_DIV        50
+#define BL_STEP_MIN             41
 
 static inline uint32_t
 bl_step(uint32_t now, uint32_t target)

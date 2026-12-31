@@ -126,16 +126,16 @@ test_step(void)
 		now = bl_step(now, target);
 	}
 	CHECK(now == target, "brightening does not arrive");
-	/* within 95% in about half a second at 20 steps a second */
+	/* within 95% in about half a second at 62.5 steps a second (bl_thread()'s 16 ms tick) */
 	now = 100 * 1024;
 	for (steps = 0; now < 765 * 1024; steps++) {
 		now = bl_step(now, target);
 	}
-	CHECK(steps >= 5 && steps <= 30, "brightening took %d steps", steps);
+	CHECK(steps >= 20 && steps <= 50, "brightening took %d steps", steps);
 	for (steps = 0; now > 135 * 1024; steps++) {
 		now = bl_step(now, 100 * 1024);
 	}
-	CHECK(steps >= 40 && steps <= 200, "darkening took %d steps", steps);
+	CHECK(steps >= 100 && steps <= 220, "darkening took %d steps", steps);
 	CHECK(bl_step(5, 5) == 5, "still");
 }
 

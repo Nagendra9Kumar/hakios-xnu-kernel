@@ -42,6 +42,8 @@
 		// restore = <307>;             // qcom,mdss-brightness-init-level: the panel is left at this for the loader
 		// bytes = <2>;                 // 2 when max is above 255
 		// byte-order = "msb-first";    // "msb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv, else "lsb-first"
+		// For "mtk" (the MediaTek DSI controller, as on the MT6899):
+		// dsi = <0x1420a000>;          // the DSI controller's registers (the SoC file's display dsi0)
 	};
 
 	// Holding the processors back when hot (Documentation/thermal.md). Leave the section out until thermal { } and

@@ -78,6 +78,7 @@ enum {
 	DARWIN_BACKLIGHT_NONE = 0,
 	DARWIN_BACKLIGHT_DCS  = 1,              /* MIPI DCS 0x51 through the SoC's DSI controller */
 	DARWIN_BACKLIGHT_SOFT = 2,              /* the display driver darkens the picture */
+	DARWIN_BACKLIGHT_MTK  = 3,              /* MIPI DCS 0x51 through a MediaTek DSI controller (VM_CMD/CMDQ) */
 };
 
 /* how a camera sensor's supply is switched (board: sensor@N { } vana, vdig, vio) */

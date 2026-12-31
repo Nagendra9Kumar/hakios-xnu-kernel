@@ -84,7 +84,7 @@
 #define KLEE_DSI0_SIZE                  0x1000u         /* 0x1420a000..0x1420afff */
 
 #define KLEE_DSI_START                  0x000u
-#define   KLEE_DSI_START_CMD            (1u << 0)
+#define   KLEE_DSI_START_EN             (1u << 0)   /* START_FLD_REG_START (mtk_dsi.c:102) */
 #define   KLEE_DSI_START_VM_CMD         (1u << 16)
 
 #define KLEE_DSI_INTEN                  0x008u
@@ -103,6 +103,7 @@
 #define   KLEE_DSI_CON_EN               (1u << 1)
 #define   KLEE_DSI_CON_PHY_RESET        (1u << 2)
 #define   KLEE_DSI_CON_DUAL_EN          (1u << 4)
+#define   KLEE_DSI_CON_CM_WAIT_LINE     (1u << 24)  /* DSI_CM_MODE_WAIT_DATA_EVERY_LINE_EN (mtk_dsi.c:139) */
 
 #define KLEE_DSI_MODE_CTRL              0x014u
 #define   KLEE_DSI_MODE_MASK            0x3u
@@ -141,11 +142,21 @@
 #define KLEE_DSI_DT_DCS_SHORT_1         0x15u
 #define KLEE_DSI_DT_DCS_LONG            0x39u
 
-#define KLEE_DSI_POLL_TIMEOUT_US        50000u  /* covers 30 Hz frame time (33.3 ms) */
+/* Official mtk_dsi.c timings:
+ *   mtk_dsi_host_send_vm_cmd() / mtk_dsi_poll_for_idle(): 100 * 1000 looks, udelay(1) apart -> 100 ms
+ *   mtk_dsi_wait_idle(dsi, flag, 2000, NULL): 2000 us idle wait before a command-mode send
+ *   panel reset delays: 10 ms (usleep_range(10*1000, ...)), 1 ms (udelay(1000)) */
+#define KLEE_DSI_POLL_TIMEOUT_US        100000u /* 100 * 1000 * 1 us */
+#define KLEE_DSI_IDLE_TIMEOUT_US        2000u   /* mtk_dsi_wait_idle(..., 2000, NULL) */
 
 static vm_offset_t g_klee_bl_dsi;
 static bool g_klee_bl_modified;
 static bool g_klee_bl_was_cmd_mode;
+static uint32_t g_klee_bl_pre_vm_con;
+static uint32_t g_klee_bl_post_vm_con;
+static uint32_t g_klee_bl_pre_intsta;
+static uint32_t g_klee_bl_post_intsta;
+static bool g_klee_bl_vm_con_restored;
 
 static inline uint32_t
 klee_dsi_rd32(vm_offset_t base, uint32_t off)
@@ -227,11 +238,33 @@ klee_dsi_pack_cmdq(vm_offset_t dsi, uint8_t dt, const uint8_t *buf, uint32_t len
 static inline bool
 klee_dsi_wait_int(vm_offset_t dsi, uint32_t bit, uint32_t timeout_us)
 {
-	for (uint32_t waited = 0; waited < timeout_us; waited += 20u) {
-		if (klee_dsi_rd32(dsi, KLEE_DSI_INTSTA) & bit) {
+	/* mtk_dsi_host_send_vm_cmd() / mtk_dsi_poll_for_idle(): up to 100 * 1000 looks, udelay(1) apart */
+	for (uint32_t looks = 0; looks < timeout_us; looks++) {
+		uint32_t st = klee_dsi_rd32(dsi, KLEE_DSI_INTSTA);
+		if (st == 0xffffffffu) {
+			return false;
+		}
+		if (st & bit) {
 			return true;
 		}
-		spin_us(20);
+		spin_us(1);
+	}
+	return false;
+}
+
+/* mtk_dsi_poll_for_idle(): wait until DSI_BUSY (INTSTA bit 31) is clear, 1 us apart */
+static inline bool
+klee_dsi_wait_idle(vm_offset_t dsi, uint32_t timeout_us)
+{
+	for (uint32_t looks = 0; looks < timeout_us; looks++) {
+		uint32_t st = klee_dsi_rd32(dsi, KLEE_DSI_INTSTA);
+		if (st == 0xffffffffu) {
+			return false;
+		}
+		if (!(st & KLEE_DSI_INT_BUSY)) {
+			return true;
+		}
+		spin_us(1);
 	}
 	return false;
 }
@@ -257,10 +290,15 @@ klee_dsi_set_bl_cmd_mode(vm_offset_t dsi, uint32_t raw)
 		return -2;
 	}
 	if (klee_dsi_rd32(dsi, KLEE_DSI_INTSTA) & KLEE_DSI_INT_BUSY) {
-		return -3;
+		if (!klee_dsi_wait_idle(dsi, KLEE_DSI_IDLE_TIMEOUT_US)) {
+			return -3;
+		}
 	}
 
-	raw = raw > KLEE_BL_RAW_MAX ? KLEE_BL_RAW_MAX : raw;
+	/* 0 = panel dark (the display-off path of hw.backlight.power), up to the panel's 14-bit maximum */
+	if (raw > KLEE_BL_RAW_MAX) {
+		raw = KLEE_BL_RAW_MAX;
+	}
 	pkt[0] = KLEE_BL_DCS_CMD;
 	pkt[1] = (uint8_t)((raw >> 8) & 0xffu);
 	pkt[2] = (uint8_t)(raw & 0xffu);
@@ -270,44 +308,78 @@ klee_dsi_set_bl_cmd_mode(vm_offset_t dsi, uint32_t raw)
 	}
 	/* INTSTA is write-0-to-clear (W0C): write ~bit directly, never RMW. */
 	klee_dsi_wr32(dsi, KLEE_DSI_INTSTA, ~KLEE_DSI_INT_CMD_DONE);
-	klee_dsi_mask32(dsi, KLEE_DSI_START, KLEE_DSI_START_CMD, 0);
-	klee_dsi_mask32(dsi, KLEE_DSI_START, KLEE_DSI_START_CMD, KLEE_DSI_START_CMD);
-	ok = klee_dsi_wait_int(dsi, KLEE_DSI_INT_CMD_DONE, KLEE_DSI_POLL_TIMEOUT_US);
+	/* mtk_dsi_start(): 0 then 1, and mtk_dsi_host_send_cmd(): DSI_START back to 0 after the trigger */
+	klee_dsi_wr32(dsi, KLEE_DSI_START, 0);
+	klee_dsi_wr32(dsi, KLEE_DSI_START, KLEE_DSI_START_EN);
+	klee_dsi_wr32(dsi, KLEE_DSI_START, 0);
+	ok = klee_dsi_wait_int(dsi, KLEE_DSI_INT_CMD_DONE, KLEE_DSI_POLL_TIMEOUT_US) &&
+	    klee_dsi_wait_idle(dsi, KLEE_DSI_IDLE_TIMEOUT_US);
 	klee_dsi_wr32(dsi, KLEE_DSI_INTSTA, ~KLEE_DSI_INT_CMD_DONE);
 	return ok ? 0 : -5;
 }
 
 /*
+ * Check whether the DSI controller is active without relying solely on CON_CTRL.DSI_EN.
+ * Verified in mtk_dsi.c:7848-7852 (mtk_dsi_analysis reports running state via DSI_START
+ * bit 0 and DSI_INTSTA.DSI_BUSY bit 31) and confirmed live on klee (CON=0x1000000 with
+ * MODE=3, INTSTA=0x800b0798 DSI_BUSY=1, SIZE=0xac401a7, VM_CON=0x25).
+ */
+static inline bool
+klee_dsi_is_active(uint32_t con, uint32_t start, uint32_t intsta)
+{
+	return (con & KLEE_DSI_CON_EN) != 0u ||
+	    (start & KLEE_DSI_START_EN) != 0u ||
+	    (intsta & KLEE_DSI_INT_BUSY) != 0u;
+}
+
+/*
  * Send DCS 0x51 (2-byte MSB-first DBV) in VIDEO mode via VM_CMD (0x200 / 0x208),
- * matching mtk_dsi_vm_cmdq() + VM_CMD_START in mtk_dsi.c.
- * Refuses to run if DSI is disabled, busy, dual-DSI, or not in video mode.
+ * matching mtk_dsi_vm_cmdq() + VM_CMD_START in mtk_dsi.c:8761-8817, 11195-11252.
+ * Note: DSI_INTSTA.DSI_BUSY (bit 31) is normally 1 during active video scanout;
+ * VM_CMD with TS_VFP_EN is designed to transmit in VFP blanking while video is running
+ * (mtk_dsi.c:8879-8915, 11250-11252 never gate VM_CMD on !DSI_BUSY).
+ * Refuses to run if DSI is inactive, dual-DSI, or in CMD mode.
  */
 static inline int
 klee_dsi_set_bl_vdo_mode(vm_offset_t dsi, uint32_t raw)
 {
-	uint32_t con, mode, data0, vm_con;
+	uint32_t con, start, intsta, mode, data0, orig_vm_con, vm_con, vm_con_mask, vm_con_val;
 	bool ok;
 
 	if (dsi == 0) {
 		return -1;
 	}
 	con = klee_dsi_rd32(dsi, KLEE_DSI_CON_CTRL);
+	start = klee_dsi_rd32(dsi, KLEE_DSI_START);
+	intsta = klee_dsi_rd32(dsi, KLEE_DSI_INTSTA);
 	mode = klee_dsi_rd32(dsi, KLEE_DSI_MODE_CTRL) & KLEE_DSI_MODE_MASK;
-	if (!(con & KLEE_DSI_CON_EN) || (con & KLEE_DSI_CON_DUAL_EN) ||
-	    mode == KLEE_DSI_MODE_CMD) {
+	orig_vm_con = klee_dsi_rd32(dsi, KLEE_DSI_VM_CMD_CON);
+	g_klee_bl_pre_vm_con = orig_vm_con;
+	g_klee_bl_post_vm_con = orig_vm_con;
+	g_klee_bl_pre_intsta = intsta;
+	g_klee_bl_post_intsta = intsta;
+	g_klee_bl_vm_con_restored = false;
+
+	if (con == 0xffffffffu || start == 0xffffffffu || intsta == 0xffffffffu ||
+	    orig_vm_con == 0xffffffffu || !klee_dsi_is_active(con, start, intsta) ||
+	    (con & KLEE_DSI_CON_DUAL_EN) || mode == KLEE_DSI_MODE_CMD) {
 		return -2;
 	}
-	if (klee_dsi_rd32(dsi, KLEE_DSI_INTSTA) & KLEE_DSI_INT_BUSY) {
-		return -3;
-	}
 
-	raw = raw > KLEE_BL_RAW_MAX ? KLEE_BL_RAW_MAX : raw;
+	/* 0 = panel dark (hw.backlight.power=0), up to the panel's 14-bit maximum */
+	if (raw > KLEE_BL_RAW_MAX) {
+		raw = KLEE_BL_RAW_MAX;
+	}
 	/* Little-endian word for 3-byte payload: {0x51, raw_hi, raw_lo, 0x00} */
 	data0 = (uint32_t)KLEE_BL_DCS_CMD |
 	    (((raw >> 8) & 0xffu) << 8) |
 	    ((raw & 0xffu) << 16);
-	vm_con = (3u << 16) | ((uint32_t)KLEE_DSI_DT_DCS_LONG << 8) |
+	/* Preserve unknown/reserved VM_CMD_CON bits (e.g. bit 2 seen in live VM_CON=0x25). */
+	vm_con_mask = (0xffu << 16) | (0xffu << 8) |
 	    KLEE_DSI_VM_LONG_PACKET | KLEE_DSI_VM_CMD_EN | KLEE_DSI_VM_TS_VFP_EN;
+	vm_con_val = (3u << 16) | ((uint32_t)KLEE_DSI_DT_DCS_LONG << 8) |
+	    KLEE_DSI_VM_LONG_PACKET | KLEE_DSI_VM_CMD_EN | KLEE_DSI_VM_TS_VFP_EN;
+	vm_con = (orig_vm_con & ~vm_con_mask) | vm_con_val;
 
 	klee_dsi_wr32(dsi, KLEE_DSI_VM_CMD_DATA0, data0);
 	klee_dsi_wr32(dsi, KLEE_DSI_VM_CMD_CON, vm_con);
@@ -316,13 +388,25 @@ klee_dsi_set_bl_vdo_mode(vm_offset_t dsi, uint32_t raw)
 	klee_dsi_mask32(dsi, KLEE_DSI_START, KLEE_DSI_START_VM_CMD, 0);
 	klee_dsi_mask32(dsi, KLEE_DSI_START, KLEE_DSI_START_VM_CMD, KLEE_DSI_START_VM_CMD);
 	ok = klee_dsi_wait_int(dsi, KLEE_DSI_INT_VM_CMD_DONE, KLEE_DSI_POLL_TIMEOUT_US);
+	g_klee_bl_post_intsta = klee_dsi_rd32(dsi, KLEE_DSI_INTSTA);
 	klee_dsi_mask32(dsi, KLEE_DSI_START, KLEE_DSI_START_VM_CMD, 0);
 	klee_dsi_wr32(dsi, KLEE_DSI_INTSTA, ~KLEE_DSI_INT_VM_CMD_DONE);
 	if (!ok) {
-		klee_dsi_mask32(dsi, KLEE_DSI_VM_CMD_CON, KLEE_DSI_VM_CMD_EN, 0);
+		klee_dsi_wr32(dsi, KLEE_DSI_VM_CMD_CON, orig_vm_con);
+		g_klee_bl_vm_con_restored = true;
+		g_klee_bl_post_vm_con = klee_dsi_rd32(dsi, KLEE_DSI_VM_CMD_CON);
 		return -5;
 	}
+	g_klee_bl_post_vm_con = klee_dsi_rd32(dsi, KLEE_DSI_VM_CMD_CON);
 	return 0;
+}
+
+/* One brightness command, whichever mode the controller is in: 0 sent, negative on refusal/timeout.
+ * Used by the hw.backlight driver (bsd/dev/board/backlight.c, backend "mtk"). */
+static inline int
+klee_dsi_bl_send(vm_offset_t dsi, bool cmd_mode, uint32_t raw)
+{
+	return cmd_mode ? klee_dsi_set_bl_cmd_mode(dsi, raw) : klee_dsi_set_bl_vdo_mode(dsi, raw);
 }
 
 /*
@@ -334,7 +418,8 @@ klee_dsi_set_bl_vdo_mode(vm_offset_t dsi, uint32_t raw)
 static inline void
 darwin_mt6899_backlight_probe(void)
 {
-	uint32_t mode = 0, con, dsi_mode, intsta, raw;
+	uint32_t mode = 0, start, con, dsi_mode, intsta, raw;
+	bool active;
 	vm_offset_t dsi;
 
 	if (darwin_board()->soc == NULL || strcmp(darwin_board()->soc, "mt6899") != 0) {
@@ -356,19 +441,26 @@ darwin_mt6899_backlight_probe(void)
 		    KLEE_DSI0_BASE_PHYS);
 		return;
 	}
+	start = klee_dsi_rd32(dsi, KLEE_DSI_START);
 	dsi_mode = klee_dsi_rd32(dsi, KLEE_DSI_MODE_CTRL);
 	intsta = klee_dsi_rd32(dsi, KLEE_DSI_INTSTA);
-	darwin_say("klee-bl: dsi0@%#llx CON=%#x(%s%s) MODE=%#x(%u) INTSTA=%#x "
+	active = klee_dsi_is_active(con, start, intsta);
+	darwin_say("klee-bl: dsi0@%#llx START=%#x CON=%#x(%s%s%s%s) MODE=%#x(%u) INTSTA=%#x "
 	    "TXRX=%#x PS=%#x SIZE=%#x CMDQ_CON=%#x VM_CON=%#x\n",
-	    KLEE_DSI0_BASE_PHYS, con,
-	    (con & KLEE_DSI_CON_EN) ? "EN" : "OFF",
-	    (con & KLEE_DSI_CON_DUAL_EN) ? ",DUAL" : "",
+	    KLEE_DSI0_BASE_PHYS, start, con,
+	    active ? "ACTIVE" : "OFF",
+	    (con & KLEE_DSI_CON_EN) ? ",CON_EN" : "",
+	    (intsta & KLEE_DSI_INT_BUSY) ? ",BUSY" : "",
+	    (con & KLEE_DSI_CON_CM_WAIT_LINE) ? ",WAIT_LINE" : "",
 	    dsi_mode, dsi_mode & KLEE_DSI_MODE_MASK, intsta,
 	    klee_dsi_rd32(dsi, KLEE_DSI_TXRX_CTRL),
 	    klee_dsi_rd32(dsi, KLEE_DSI_PSCTRL),
 	    klee_dsi_rd32(dsi, KLEE_DSI_SIZE_CON),
 	    klee_dsi_rd32(dsi, KLEE_DSI_CMDQ_CON),
 	    klee_dsi_rd32(dsi, KLEE_DSI_VM_CMD_CON));
+	if (con & KLEE_DSI_CON_DUAL_EN) {
+		darwin_say("klee-bl: warning: DSI_DUAL_EN set\n");
+	}
 
 	if (mode < 2u) {
 		darwin_say("klee-bl: read-only probe complete (klee_bl=1); zero writes issued\n");
@@ -395,7 +487,16 @@ darwin_mt6899_backlight_probe(void)
 		if (rc == 0) {
 			g_klee_bl_modified = true;
 		}
-		darwin_say("klee-bl: DCS 0x51 raw=%u (%#x) rc=%d\n", raw, raw, rc);
+		if (g_klee_bl_was_cmd_mode) {
+			darwin_say("klee-bl: DCS 0x51 cmd raw=%u (%#x) rc=%d\n", raw, raw, rc);
+		} else {
+			darwin_say("klee-bl: DCS 0x51 vdo raw=%u (%#x) rc=%d "
+			    "VM_CON=%#x->%#x%s INTSTA=%#x->%#x\n",
+			    raw, raw, rc,
+			    g_klee_bl_pre_vm_con, g_klee_bl_post_vm_con,
+			    g_klee_bl_vm_con_restored ? "(restored)" : "",
+			    g_klee_bl_pre_intsta, g_klee_bl_post_intsta);
+		}
 	}
 }
 

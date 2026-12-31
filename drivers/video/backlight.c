@@ -33,6 +33,10 @@
  *          clock of its registers. A command that could not be sent is tried again a moment later;
  *          three in a row the controller does not report sent within 20 ms stop this backend for the
  *          run (but for one last try at the run's end, to leave the panel lit for the loader).
+ *   mtk    MIPI DCS set_display_brightness (0x51) through a MediaTek DSI controller (mt6899_backlight.h,
+ *          from MediaTek's mtk_dsi.c): VM_CMD in the vertical blanking for a video-mode panel, CMDQ0 for
+ *          a command-mode one. The controller is the one the firmware left scanning the panel out; the
+ *          command waits up to 100 ms (mtk_dsi_host_send_vm_cmd), 1 us a look.
  *   soft   no panel to tell: the display driver (MiniIOMobileFramebuffer.cpp) darkens every pixel on
  *          its way to the panel, from a copy in memory, so a new level is shown at once even when no
  *          new frame comes. Works anywhere (QEMU); costs a copy of each frame.
@@ -44,7 +48,7 @@
  *   backlight=0        off (default): nothing touched, no sysctls answer anything but "none"
  *   backlight=1        the profile's backend, read only: the DSI controller's version and state logged
  *   backlight=2        the profile's backend in use
- *   bl_backend=dcs|soft|none
+ *   bl_backend=dcs|mtk|soft|none
  *   bl_dsi=ADDRESS     the DSI controller's registers (physical)
  *   bl_min= bl_max=    the panel's numbers for the lowest and the highest brightness
  *   bl_bytes=1|2       how many bytes the panel's 0x51 takes; bl_le=1: least significant first
@@ -82,8 +86,8 @@
 
 /* ---- what differs between devices ----------------------------------------------------------------- */
 
-enum bl_backend { BL_NONE, BL_DCS, BL_SOFT };
-static const char *const bl_backend_names[] = { "none", "dcs", "soft" };
+enum bl_backend { BL_NONE, BL_DCS, BL_SOFT, BL_MTK };
+static const char *const bl_backend_names[] = { "none", "dcs", "soft", "mtk" };
 
 /*
  * What is used: the board's values (board/board.h: arch/arm64/boot/dts/NAME/board.dts backlight { }, and its SoC's
@@ -131,6 +135,7 @@ bl_choose(void)
 	} else {
 		profile.board = board->name;
 		profile.backend = board->backlight.type == DARWIN_BACKLIGHT_DCS ? BL_DCS :
+		    board->backlight.type == DARWIN_BACKLIGHT_MTK ? BL_MTK :
 		    board->backlight.type == DARWIN_BACKLIGHT_SOFT ? BL_SOFT : BL_NONE;
 		profile.dsi = board->backlight.dsi;
 		profile.raw_min = board->backlight.raw_min;
@@ -150,7 +155,8 @@ bl_choose(void)
 	}
 	mode = mode > 2 ? 2 : mode;
 	if (PE_parse_boot_argn("bl_backend", backend, sizeof(backend))) {
-		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
+		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "mtk") == 0 ? BL_MTK :
+		    strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
 	}
 	if (PE_parse_boot_argn("bl_dsi", &value, sizeof(value))) {
 		profile.dsi = value;
@@ -183,6 +189,14 @@ bl_choose(void)
 		 */
 		say("backlight: %s: no complete DCS profile (DSI %#x, display clocks %#x, %u to %u, %u bytes): the picture is "
 		    "darkened instead (backend soft)\n", profile.board, profile.dsi, profile.dispcc, profile.raw_min, profile.raw_max,
+		    profile.bytes);
+		profile.backend = mode == 2 ? BL_SOFT : BL_NONE;
+	}
+	if (profile.backend == BL_MTK && (profile.dsi == 0 ||
+	    profile.raw_min == 0 || profile.raw_max <= profile.raw_min || (profile.bytes != 1 && profile.bytes != 2) ||
+	    (profile.bytes == 1 && profile.raw_max > 0xff))) {
+		say("backlight: %s: no complete MTK DSI profile (DSI %#x, %u to %u, %u bytes): the picture is "
+		    "darkened instead (backend soft)\n", profile.board, profile.dsi, profile.raw_min, profile.raw_max,
 		    profile.bytes);
 		profile.backend = mode == 2 ? BL_SOFT : BL_NONE;
 	}
@@ -256,6 +270,7 @@ static vm_offset_t dsi, gcc, dispcc;
 #define DARWIN_MMIO_SYNC
 #include "mmio.h"
 #include "time.h"
+#include "mt6899_backlight.h"   /* backend mtk: MediaTek DSI VM_CMD / CMDQ0 (0x51), mtk_dsi.c timings */
 
 /*
  * May the DSI controller's registers be touched now? The display block powered, the bus clock of its
@@ -462,6 +477,72 @@ dcs_send(uint32_t raw)
 	return true;
 }
 
+/* ---- backend mtk: a MediaTek DSI controller (mtk_dsi.c; helpers in mt6899_backlight.h) ----------------- */
+
+static vm_offset_t mtk_dsi;             /* the controller's registers, mapped */
+static bool mtk_cmd_mode;               /* DSI_MODE_CTRL[1:0] == 0: commands through CMDQ0, else VM_CMD */
+
+static bool
+mtk_start(void)
+{
+	uint32_t con, start, intsta, mctrl;
+	vm_offset_t map;
+
+	map = ml_io_map(profile.dsi, KLEE_DSI0_SIZE);
+	if (map == 0) {
+		say("backlight: mtk: cannot map the DSI controller at %#x\n", profile.dsi);
+		return false;
+	}
+	con = klee_dsi_rd32(map, KLEE_DSI_CON_CTRL);
+	if (con == 0xffffffffu) {
+		say("backlight: mtk: DSI at %#x reads 0xffffffff (clock-gated or bus fault)\n", profile.dsi);
+		return false;
+	}
+	start = klee_dsi_rd32(map, KLEE_DSI_START);
+	mctrl = klee_dsi_rd32(map, KLEE_DSI_MODE_CTRL);
+	intsta = klee_dsi_rd32(map, KLEE_DSI_INTSTA);
+	say("backlight: mtk: DSI at %#x: START=%#x CON=%#x (%s%s%s%s) MODE=%u INTSTA=%#x VM_CON=%#x\n",
+	    profile.dsi, start, con, klee_dsi_is_active(con, start, intsta) ? "ACTIVE" : "OFF",
+	    (con & KLEE_DSI_CON_EN) ? ",CON_EN" : "", (intsta & KLEE_DSI_INT_BUSY) ? ",BUSY" : "",
+	    (con & KLEE_DSI_CON_CM_WAIT_LINE) ? ",WAIT_LINE" : "", mctrl & KLEE_DSI_MODE_MASK, intsta,
+	    klee_dsi_rd32(map, KLEE_DSI_VM_CMD_CON));
+	if (!klee_dsi_is_active(con, start, intsta)) {
+		say("backlight: mtk: the controller is off (the firmware did not leave the panel lit through it): nothing done\n");
+		return false;
+	}
+	if (con & KLEE_DSI_CON_DUAL_EN) {
+		say("backlight: mtk: DSI_DUAL_EN is set; only this controller is driven\n");
+	}
+	mtk_cmd_mode = (mctrl & KLEE_DSI_MODE_MASK) == KLEE_DSI_MODE_CMD;
+	if (mtk_cmd_mode != !profile.video_mode) {
+		say("backlight: mtk: the controller runs a %s-mode panel, the profile says %s mode: going by the controller\n",
+		    mtk_cmd_mode ? "command" : "video", profile.video_mode ? "video" : "command");
+		profile.video_mode = !mtk_cmd_mode;
+	}
+	mtk_dsi = map;
+	return true;
+}
+
+static bool
+mtk_send(uint32_t raw)
+{
+	int rc;
+
+	if (mtk_dsi == 0) {
+		return false;
+	}
+	rc = klee_dsi_bl_send(mtk_dsi, mtk_cmd_mode, raw);
+	if (rc != 0) {
+		/* (one may be lost to a moment's trouble; more in a row and the controller is not answering) */
+		broken = broken || ++unsent >= DCS_UNSENT_MAX;
+		say("backlight: mtk: brightness %u NOT SENT in 100 ms (rc %d)%s\n", raw, rc,
+		    broken ? ": no more commands this run" : "");
+		return false;
+	}
+	unsent = 0;
+	return true;
+}
+
 /* ---- the light, followed ------------------------------------------------------------------------- */
 
 /* the light at `level': false when the panel could not be told (then it is to be tried again) */
@@ -477,6 +558,18 @@ apply(uint32_t level)
 			break;
 		}
 		if (broken || !dcs_send(raw)) {
+			return false;
+		}
+		shown_raw = raw;
+		break;
+	}
+	case BL_MTK: {
+		uint32_t raw = bl_level_to_raw(level, profile.raw_min, profile.raw_max);
+
+		if (raw == shown_raw) {
+			break;
+		}
+		if (broken || !mtk_send(raw)) {
 			return false;
 		}
 		shown_raw = raw;
@@ -518,6 +611,15 @@ apply_dark(void)
 		}
 		shown_raw = 0;
 		break;
+	case BL_MTK:
+		if (shown_raw == 0) {
+			break;
+		}
+		if (broken || !mtk_send(0)) {
+			return false;
+		}
+		shown_raw = 0;
+		break;
 	case BL_SOFT:
 		if (soft_dim != 0) {
 			soft_dim = 0;
@@ -535,7 +637,8 @@ apply_dark(void)
 /* dimmed (the idle timer's first step, or Darwin's dimmed display mode): at most this */
 #define BL_DIMMED_MAX   150
 
-#define TICK_MS         50
+/* one tick of bl_thread(): 16 ms (a frame at 60 Hz), so a fade is seen as a fade and not as steps */
+#define TICK_MS         16
 
 static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
@@ -585,9 +688,9 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		goal = on == 2 && target > BL_DIMMED_MAX ? BL_DIMMED_MAX : target;
 		goal = goal > cap ? cap : goal;
 		if (now != goal << 10) {
-			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
-			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
-			    now - (now - (goal << 10) + 3) / 4) : bl_step(now, goal << 10);
+			/* by hand: there in about a fifth of a second; automatic: bl_step()'s pace */
+			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 11) / 12 :
+			    now - (now - (goal << 10) + 11) / 12) : bl_step(now, goal << 10);
 			behind = true;
 		}
 		if (behind) {
@@ -755,6 +858,16 @@ darwin_backlight_init(void)
 		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s", profile.bytes == 2 ?
 		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command");
 	}
+	if (profile.backend == BL_MTK) {
+		if (!mtk_start() || mode < 2) {
+			profile.backend = BL_NONE;
+			return;
+		}
+		say("backlight: mtk: the panel's brightness is ours: %u to %u, %u byte%s %s, %s mode\n", profile.raw_min,
+		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s",
+		    profile.bytes == 2 ? (profile.little_endian ? "LSB first" : "MSB first") : "",
+		    mtk_cmd_mode ? "command" : "video");
+	}
 	if (profile.backend == BL_NONE) {
 		return;
 	}
@@ -772,6 +885,12 @@ darwin_backlight_init(void)
 void
 darwin_backlight_quiesce(void)
 {
+	if (profile.backend == BL_MTK) {
+		if (profile.raw_restore != 0 && mtk_send(profile.raw_restore)) {
+			say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);
+		}
+		return;
+	}
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}
