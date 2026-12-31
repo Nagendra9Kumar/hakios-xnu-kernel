@@ -1288,7 +1288,7 @@ ml_selftest(void)
 	uint32_t sizes[1] = { 0x1000 };
 	struct ml_queue *mq = NULL;
 	uint64_t va = 0, want = (uint64_t)ML_SELFTEST_START + (uint64_t)ML_SELFTEST_VALUE;
-	uint64_t cmd[8], at, len, ctx_va = 0, first_va = 0;
+	uint64_t cmd[16], at, len, ctx_va = 0, first_va = 0;
 	vm_offset_t mem = 0;
 	unsigned n = 0, as;
 	bool wrote = false, seq = false, ok = false;
