@@ -19,10 +19,14 @@
  * i2c@11d00000 (slave 0x5A, APDMA 0x11300200..0x1130027F) without modifying the battery header.
  *
  * Boot-arg gating (DISABLED by default — zero MMIO reads/writes unless explicitly enabled):
- *   klee_haptic=0   disabled (default)
- *   klee_haptic=1   strictly read-only chip-ID / qualify / status / standby probe
- *                   (does NOT read RC register SYSINT 0x02, avoiding clear-on-read side effect!)
- *   klee_haptic=2   full AW86927 init with klee DT params + safety checks + optional CONT trigger
+ *   klee_haptic=0       disabled (default)
+ *   klee_haptic=1       strictly read-only chip-ID / qualify / status / standby probe
+ *                       (does NOT read RC register SYSINT 0x02, avoiding clear-on-read side effect!)
+ *   klee_haptic=2       full AW86927 init with klee DT params + safety checks + optional CONT trigger
+ *   klee_haptic_rst=0|1 independent gate (default 0): when klee_haptic >= 1 && klee_haptic_rst == 1,
+ *                       release gpio22(rst) HIGH via atomic DO0_SET (0x0104), wait 8 ms, probe,
+ *                       and roll back to original state via DO0_CLR/DO0_SET if probe fails.
+ *                       With klee_haptic=1, AW86927 I2C registers remain strictly read-only.
  *
  * Live klee DT facts (verified via read-only ADB / Phase 4 DT dump):
  *   - Input device: awinic_haptic (event4), bound to 0-005a -> 11d00000.i2c/i2c-0/0-005a
@@ -105,8 +109,18 @@
 #define KLEE_HAP_HW_RESET_WAIT_US       8000u           /* awinic_hw_reset (aw_haptic.c:390) */
 #define KLEE_HAP_DET_WAIT_US            3500u           /* vbat/rl det wait (aw86927.c:1082) */
 
+/* MT6899 gpio@10005000 offsets (verified in touch_spi.c:758-763, mt6899_connsys.h:162-165) */
+#define KLEE_HAP_GPIO_DIR_BASE          0x0000u         /* stride 0x10 per 32 pins */
+#define KLEE_HAP_GPIO_DO_BASE           0x0100u         /* stride 0x10 per 32 pins */
+#define KLEE_HAP_GPIO_DI_BASE           0x0200u         /* stride 0x10 per 32 pins */
+#define KLEE_HAP_GPIO_MODE_BASE         0x0300u         /* stride 0x10 per 8 pins, 4b/pin */
+#define KLEE_HAP_GPIO_REG_SET           0x0004u         /* atomic W1S (touch_spi.c:762) */
+#define KLEE_HAP_GPIO_REG_CLR           0x0008u         /* atomic W1C (touch_spi.c:763) */
+#define KLEE_HAP_GPIO_DO0_SET           (KLEE_HAP_GPIO_DO_BASE + KLEE_HAP_GPIO_REG_SET) /* 0x0104u */
+#define KLEE_HAP_GPIO_DO0_CLR           (KLEE_HAP_GPIO_DO_BASE + KLEE_HAP_GPIO_REG_CLR) /* 0x0108u */
+
 /* --------------------------------------------------------------------------
- * MediaTek I2C v2 controller registers (i2c-mt65xx.c)
+ * MediaTek I2C v2 controller registers (i2c-mt65xx.c:243-273)
  * Distinct names from mt6899_mt6375_battery.h to allow co-inclusion in one TU.
  * -------------------------------------------------------------------------- */
 #define KLEE_HAP_I2C_OFF_DATA_PORT      0x00u
@@ -118,13 +132,18 @@
 #define KLEE_HAP_I2C_OFF_TRANSAC_LEN    0x18u
 #define KLEE_HAP_I2C_OFF_TIMING         0x20u
 #define KLEE_HAP_I2C_OFF_START          0x24u
+#define KLEE_HAP_I2C_OFF_LTIMING        0x2cu           /* OFFSET_LTIMING (i2c-mt65xx.c:256) */
+#define KLEE_HAP_I2C_OFF_HS             0x30u           /* OFFSET_HS (i2c-mt65xx.c:257) */
+#define KLEE_HAP_I2C_OFF_IO_CONFIG      0x34u           /* OFFSET_IO_CONFIG (i2c-mt65xx.c:258) */
 #define KLEE_HAP_I2C_OFF_FIFO_ADDR_CLR  0x38u
 #define KLEE_HAP_I2C_OFF_TRANS_LEN_AUX  0x44u
+#define KLEE_HAP_I2C_OFF_CLOCK_DIV      0x48u           /* OFFSET_CLOCK_DIV (i2c-mt65xx.c:263) */
 #define KLEE_HAP_I2C_OFF_SOFTRESET      0x50u           /* OFFSET_SOFTRESET (i2c-mt65xx.c:264) */
 #define KLEE_HAP_I2C_OFF_SLAVE_ADDR1    0x94u           /* slave_addr_ver == 1 */
 #define KLEE_HAP_I2C_OFF_DEBUGSTAT      0xe4u
 #define KLEE_HAP_I2C_OFF_FIFO_STAT      0xf4u
 
+#define KLEE_HAP_I2C_IO_OPEN_DRAIN      0x0003u         /* I2C_IO_CONFIG_OPEN_DRAIN (i2c-mt65xx.c:51) */
 #define KLEE_HAP_I2C_SOFT_RST           0x01u           /* I2C_SOFT_RST (i2c-mt65xx.c:53) */
 
 #define KLEE_HAP_I2C_INTR_TRANSAC_COMP  (1u << 0)
@@ -1288,6 +1307,13 @@ struct klee_hap_i2c_bus {
 	bool        slave_addr_v1;  /* true -> OFFSET_SLAVE_ADDR1 (0x94) */
 	bool        auto_restart;   /* true on mt6897/mt6989/mt6991 */
 	lck_mtx_t  *lock;           /* serializes I2C0 controller access */
+	/* Diagnostic snapshot of the last transfer attempt */
+	uint32_t    last_io;
+	uint32_t    last_ctrl;
+	uint32_t    last_clkdiv;
+	uint32_t    last_slave;
+	uint32_t    last_start;
+	uint32_t    last_stat;
 };
 
 static inline void
@@ -1341,7 +1367,7 @@ klee_hap_i2c_ready(const struct klee_hap_i2c_bus *bus)
 }
 
 static inline int
-klee_hap_i2c_poll_stat(const struct klee_hap_i2c_bus *bus)
+klee_hap_i2c_poll_stat(struct klee_hap_i2c_bus *bus)
 {
 	uint32_t elapsed = 0, stat = 0;
 
@@ -1353,6 +1379,7 @@ klee_hap_i2c_poll_stat(const struct klee_hap_i2c_bus *bus)
 		if (elapsed >= KLEE_HAP_I2C_POLL_TIMEOUT_US) {
 			uint32_t clr_fifo = KLEE_HAP_I2C_FIFO_CLR |
 			    (bus->ch_offset != 0u ? KLEE_HAP_I2C_FIFO_CLR_MCH : 0u);
+			bus->last_stat = 0u;
 			klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_FIFO_ADDR_CLR, clr_fifo);
 			klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_SOFTRESET, KLEE_HAP_I2C_SOFT_RST);
 			spin_us(2u);
@@ -1362,6 +1389,7 @@ klee_hap_i2c_poll_stat(const struct klee_hap_i2c_bus *bus)
 		spin_us(5u);
 		elapsed += 5u;
 	}
+	bus->last_stat = stat;
 	if (stat == 0xffffffffu) {
 		return KLEE_HAP_ERR_IO;
 	}
@@ -1372,8 +1400,8 @@ klee_hap_i2c_poll_stat(const struct klee_hap_i2c_bus *bus)
 static inline int
 klee_hap_i2c_read_regs(void *ctx, uint8_t reg, uint8_t *buf, uint8_t len)
 {
-	const struct klee_hap_i2c_bus *bus = (const struct klee_hap_i2c_bus *)ctx;
-	uint32_t ctrl, clr_fifo, start;
+	struct klee_hap_i2c_bus *bus = (struct klee_hap_i2c_bus *)ctx;
+	uint32_t orig_ctrl, orig_mask, orig_io, dbg, fifo, ctrl, clr_fifo, slave_val, start;
 	int rc;
 
 	if (buf == NULL || len == 0u || len > KLEE_HAP_I2C_FIFO_SIZE) {
@@ -1387,17 +1415,41 @@ klee_hap_i2c_read_regs(void *ctx, uint8_t reg, uint8_t *buf, uint8_t len)
 		klee_hap_i2c_unlock(bus);
 		return KLEE_HAP_ERR_NOT_READY;
 	}
-	ctrl = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_CONTROL);
+	dbg = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_DEBUGSTAT);
+	fifo = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_FIFO_STAT);
+	if (dbg == 0xffffffffu || fifo == 0xffffffffu) {
+		klee_hap_i2c_unlock(bus);
+		return KLEE_HAP_ERR_IO;
+	}
+	if ((dbg & 0xffu) != 0u || (fifo & 0x0fu) != 0u) {
+		klee_hap_i2c_unlock(bus);
+		return KLEE_HAP_ERR_TIMEOUT;
+	}
+
+	orig_ctrl = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_CONTROL);
+	orig_mask = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_INTR_MASK);
+	orig_io = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_IO_CONFIG);
+	bus->last_clkdiv = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_CLOCK_DIV);
+	/* Ensure open-drain (0x3) when controller reset left IO_CONFIG=0 (i2c-mt65xx.c:51,1056). */
+	if (orig_io == 0u) {
+		klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_IO_CONFIG, KLEE_HAP_I2C_IO_OPEN_DRAIN);
+	}
+	bus->last_io = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_IO_CONFIG);
+
+	ctrl = orig_ctrl;
 	ctrl &= ~(KLEE_HAP_I2C_CTRL_DIR_CHANGE | KLEE_HAP_I2C_CTRL_RS |
 	    KLEE_HAP_I2C_CTRL_DMA_EN | KLEE_HAP_I2C_CTRL_DMAACK_EN |
 	    KLEE_HAP_I2C_CTRL_ASYNC_MODE);
 	ctrl |= KLEE_HAP_I2C_CTRL_DIR_CHANGE | KLEE_HAP_I2C_CTRL_RS |
 	    KLEE_HAP_I2C_CTRL_ACKERR_DET_EN;
 	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_CONTROL, ctrl);
+	bus->last_ctrl = ctrl;
 
+	slave_val = ((uint32_t)(bus->slave7 & 0x7fu)) << 1;
 	klee_hap_i2c_wr32(bus,
 	    bus->slave_addr_v1 ? KLEE_HAP_I2C_OFF_SLAVE_ADDR1 : KLEE_HAP_I2C_OFF_SLAVE_ADDR,
-	    ((uint32_t)(bus->slave7 & 0x7fu)) << 1);
+	    slave_val);
+	bus->last_slave = slave_val;
 	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_INTR_STAT, KLEE_HAP_I2C_INTR_ALL_CLR);
 	clr_fifo = KLEE_HAP_I2C_FIFO_CLR | (bus->ch_offset != 0u ? KLEE_HAP_I2C_FIFO_CLR_MCH : 0u);
 	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_FIFO_ADDR_CLR, clr_fifo);
@@ -1410,6 +1462,7 @@ klee_hap_i2c_read_regs(void *ctx, uint8_t reg, uint8_t *buf, uint8_t len)
 
 	start = KLEE_HAP_I2C_START_TRANSAC |
 	    (bus->auto_restart ? KLEE_HAP_I2C_START_RS_MUL_TRIG : 0u);
+	bus->last_start = start;
 	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_START, start);
 
 	rc = klee_hap_i2c_poll_stat(bus);
@@ -1418,6 +1471,9 @@ klee_hap_i2c_read_regs(void *ctx, uint8_t reg, uint8_t *buf, uint8_t len)
 			buf[i] = klee_hap_i2c_rd8(bus, KLEE_HAP_I2C_OFF_DATA_PORT);
 		}
 	}
+	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_IO_CONFIG, orig_io);
+	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_CONTROL, orig_ctrl);
+	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_INTR_MASK, orig_mask);
 	klee_hap_i2c_unlock(bus);
 	return rc;
 }
@@ -1425,8 +1481,8 @@ klee_hap_i2c_read_regs(void *ctx, uint8_t reg, uint8_t *buf, uint8_t len)
 static inline int
 klee_hap_i2c_write_regs(void *ctx, uint8_t reg, const uint8_t *buf, uint8_t len)
 {
-	const struct klee_hap_i2c_bus *bus = (const struct klee_hap_i2c_bus *)ctx;
-	uint32_t ctrl, clr_fifo, start;
+	struct klee_hap_i2c_bus *bus = (struct klee_hap_i2c_bus *)ctx;
+	uint32_t orig_ctrl, orig_mask, orig_io, dbg, fifo, ctrl, clr_fifo, slave_val, start;
 	int rc;
 
 	if (buf == NULL || len == 0u || (uint32_t)(1u + len) > KLEE_HAP_I2C_FIFO_SIZE) {
@@ -1440,16 +1496,39 @@ klee_hap_i2c_write_regs(void *ctx, uint8_t reg, const uint8_t *buf, uint8_t len)
 		klee_hap_i2c_unlock(bus);
 		return KLEE_HAP_ERR_NOT_READY;
 	}
-	ctrl = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_CONTROL);
+	dbg = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_DEBUGSTAT);
+	fifo = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_FIFO_STAT);
+	if (dbg == 0xffffffffu || fifo == 0xffffffffu) {
+		klee_hap_i2c_unlock(bus);
+		return KLEE_HAP_ERR_IO;
+	}
+	if ((dbg & 0xffu) != 0u || (fifo & 0x0fu) != 0u) {
+		klee_hap_i2c_unlock(bus);
+		return KLEE_HAP_ERR_TIMEOUT;
+	}
+
+	orig_ctrl = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_CONTROL);
+	orig_mask = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_INTR_MASK);
+	orig_io = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_IO_CONFIG);
+	bus->last_clkdiv = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_CLOCK_DIV);
+	if (orig_io == 0u) {
+		klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_IO_CONFIG, KLEE_HAP_I2C_IO_OPEN_DRAIN);
+	}
+	bus->last_io = klee_hap_i2c_rd32(bus, KLEE_HAP_I2C_OFF_IO_CONFIG);
+
+	ctrl = orig_ctrl;
 	ctrl &= ~(KLEE_HAP_I2C_CTRL_DIR_CHANGE | KLEE_HAP_I2C_CTRL_RS |
 	    KLEE_HAP_I2C_CTRL_DMA_EN | KLEE_HAP_I2C_CTRL_DMAACK_EN |
 	    KLEE_HAP_I2C_CTRL_ASYNC_MODE);
 	ctrl |= KLEE_HAP_I2C_CTRL_ACKERR_DET_EN;
 	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_CONTROL, ctrl);
+	bus->last_ctrl = ctrl;
 
+	slave_val = ((uint32_t)(bus->slave7 & 0x7fu)) << 1;
 	klee_hap_i2c_wr32(bus,
 	    bus->slave_addr_v1 ? KLEE_HAP_I2C_OFF_SLAVE_ADDR1 : KLEE_HAP_I2C_OFF_SLAVE_ADDR,
-	    ((uint32_t)(bus->slave7 & 0x7fu)) << 1);
+	    slave_val);
+	bus->last_slave = slave_val;
 	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_INTR_STAT, KLEE_HAP_I2C_INTR_ALL_CLR);
 	clr_fifo = KLEE_HAP_I2C_FIFO_CLR | (bus->ch_offset != 0u ? KLEE_HAP_I2C_FIFO_CLR_MCH : 0u);
 	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_FIFO_ADDR_CLR, clr_fifo);
@@ -1464,8 +1543,12 @@ klee_hap_i2c_write_regs(void *ctx, uint8_t reg, const uint8_t *buf, uint8_t len)
 
 	start = KLEE_HAP_I2C_START_TRANSAC |
 	    (bus->auto_restart ? KLEE_HAP_I2C_START_RS_MUL_TRIG : 0u);
+	bus->last_start = start;
 	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_START, start);
 	rc = klee_hap_i2c_poll_stat(bus);
+	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_IO_CONFIG, orig_io);
+	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_CONTROL, orig_ctrl);
+	klee_hap_i2c_wr32(bus, KLEE_HAP_I2C_OFF_INTR_MASK, orig_mask);
 	klee_hap_i2c_unlock(bus);
 	return rc;
 }
@@ -1497,7 +1580,14 @@ static bool klee_hap_active;
 static inline void
 darwin_mt6899_haptic_init(void)
 {
-	uint32_t level = 0, timing;
+	uint32_t level = 0, rst_en = 0, timing;
+	uint32_t orig_mode = 0, orig_dir = 0, orig_out = 0;
+	const uint32_t rst_bit = 1u << KLEE_HAP_RESET_GPIO_PIN;
+	const uint32_t mode2_off = KLEE_HAP_GPIO_MODE_BASE +
+	    (KLEE_HAP_RESET_GPIO_PIN / 8u) * 0x10u;
+	const uint32_t mode_shift = (KLEE_HAP_RESET_GPIO_PIN & 7u) * 4u;
+	vm_offset_t gpio = 0;
+	bool rst_applied = false;
 	struct klee_hap_probe_info info;
 	int rc;
 
@@ -1508,6 +1598,7 @@ darwin_mt6899_haptic_init(void)
 	if (!PE_parse_boot_argn("klee_haptic", &level, sizeof(level)) || level == 0u) {
 		return;
 	}
+	(void)PE_parse_boot_argn("klee_haptic_rst", &rst_en, sizeof(rst_en));
 
 	memset(&klee_hap_global, 0, sizeof(klee_hap_global));
 	memset(&klee_hap_global_bus, 0, sizeof(klee_hap_global_bus));
@@ -1532,13 +1623,76 @@ darwin_mt6899_haptic_init(void)
 		    KLEE_HAP_I2C_PHYS, timing);
 		return;
 	}
-	darwin_say("klee-haptic: i2c@%#llx TIMING=%#x CTRL=%#x FIFO=%#x STAT=%#x DBG=%#x\n",
+	darwin_say("klee-haptic: i2c@%#llx TIMING=%#x CTRL=%#x IO=%#x CLK_DIV=%#x "
+	    "LTIMING=%#x HS=%#x FIFO=%#x STAT=%#x DBG=%#x\n",
 	    KLEE_HAP_I2C_PHYS,
 	    timing,
 	    klee_hap_i2c_rd32(&klee_hap_global_bus, KLEE_HAP_I2C_OFF_CONTROL),
+	    klee_hap_i2c_rd32(&klee_hap_global_bus, KLEE_HAP_I2C_OFF_IO_CONFIG),
+	    klee_hap_i2c_rd32(&klee_hap_global_bus, KLEE_HAP_I2C_OFF_CLOCK_DIV),
+	    klee_hap_i2c_rd32(&klee_hap_global_bus, KLEE_HAP_I2C_OFF_LTIMING),
+	    klee_hap_i2c_rd32(&klee_hap_global_bus, KLEE_HAP_I2C_OFF_HS),
 	    klee_hap_i2c_rd32(&klee_hap_global_bus, KLEE_HAP_I2C_OFF_FIFO_STAT),
 	    klee_hap_i2c_rd32(&klee_hap_global_bus, KLEE_HAP_I2C_OFF_INTR_STAT),
 	    klee_hap_i2c_rd32(&klee_hap_global_bus, KLEE_HAP_I2C_OFF_DEBUGSTAT));
+
+	/* Snapshot reset-gpio (pin 22) and irq-gpio (pin 21) on gpio@10005000. */
+	gpio = ml_io_map((vm_offset_t)KLEE_HAP_PINCTRL_PHYS, 0x1000u);
+	if (gpio != 0) {
+		uint32_t dir0 = *(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DIR_BASE);
+		uint32_t do0 = *(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DO_BASE);
+		uint32_t di0 = *(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DI_BASE);
+		uint32_t mode2 = *(volatile uint32_t *)(gpio + mode2_off);
+
+		orig_mode = (mode2 >> mode_shift) & 0xfu;
+		orig_dir = (dir0 >> KLEE_HAP_RESET_GPIO_PIN) & 1u;
+		orig_out = (do0 >> KLEE_HAP_RESET_GPIO_PIN) & 1u;
+		darwin_say("klee-haptic: gpio22(rst) mode=%u dir=%u out=%u in=%u; "
+		    "gpio21(irq) mode=%u dir=%u in=%u\n",
+		    orig_mode, orig_dir, orig_out,
+		    (di0 >> KLEE_HAP_RESET_GPIO_PIN) & 1u,
+		    (mode2 >> ((KLEE_HAP_IRQ_GPIO_PIN & 7u) * 4u)) & 0xfu,
+		    (dir0 >> KLEE_HAP_IRQ_GPIO_PIN) & 1u,
+		    (di0 >> KLEE_HAP_IRQ_GPIO_PIN) & 1u);
+
+		/*
+		 * Independently gated hardware reset release (klee_haptic_rst=1).
+		 * Uses verified atomic SET/CLR registers (touch_spi.c:758-763).
+		 * Wait 8 ms (aw_haptic.c:371,390) — single bounded wait, zero loop.
+		 */
+		if (level >= 1u && rst_en == 1u) {
+			if (orig_mode != 0u) {
+				*(volatile uint32_t *)(gpio + mode2_off + KLEE_HAP_GPIO_REG_CLR) =
+				    0xfu << mode_shift;
+			}
+			/* Drive latch HIGH before enabling output direction if currently input. */
+			*(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DO0_SET) = rst_bit;
+			if (orig_dir == 0u) {
+				*(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DIR_BASE +
+				    KLEE_HAP_GPIO_REG_SET) = rst_bit;
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+			rst_applied = true;
+			spin_us(KLEE_HAP_HW_RESET_WAIT_US);
+			{
+				uint32_t ndir = (*(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DIR_BASE) >>
+				    KLEE_HAP_RESET_GPIO_PIN) & 1u;
+				uint32_t nout = (*(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DO_BASE) >>
+				    KLEE_HAP_RESET_GPIO_PIN) & 1u;
+				uint32_t nin = (*(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DI_BASE) >>
+				    KLEE_HAP_RESET_GPIO_PIN) & 1u;
+				uint32_t nmode = (*(volatile uint32_t *)(gpio + mode2_off) >>
+				    mode_shift) & 0xfu;
+				darwin_say("klee-haptic: gpio22(rst) released (DO0_SET=0x%x, wait=%uus): "
+				    "mode=%u dir=%u out=%u in=%u\n",
+				    KLEE_HAP_GPIO_DO0_SET, KLEE_HAP_HW_RESET_WAIT_US,
+				    nmode, ndir, nout, nin);
+			}
+		}
+	} else if (rst_en == 1u) {
+		darwin_say("klee-haptic: warning: klee_haptic_rst=1 but gpio@%#llx map failed\n",
+		    KLEE_HAP_PINCTRL_PHYS);
+	}
 
 	klee_hap_global.ops.ctx = &klee_hap_global_bus;
 	klee_hap_global.ops.read_regs = klee_hap_i2c_read_regs;
@@ -1547,23 +1701,83 @@ darwin_mt6899_haptic_init(void)
 	klee_hap_global.ops.now_us = klee_hap_xnu_now_us;
 
 	rc = klee_hap_probe_readonly(&klee_hap_global, &info);
-	darwin_say("klee-haptic: probe rc=%d id=%#04x id0=%#x efcfg6=%#x sysst=%#x sysst2=%#x "
+	if (rc != KLEE_HAP_OK) {
+		darwin_say("klee-haptic: xfer fail rc=%d (%s) IO=%#x CTRL=%#x SLAVE_ADDR=%#x "
+		    "CLOCK_DIV=%#x START=%#x INTR_STAT=%#x\n",
+		    rc,
+		    rc == KLEE_HAP_ERR_NACK ? "NACK" :
+		    rc == KLEE_HAP_ERR_TIMEOUT ? "TIMEOUT" :
+		    rc == KLEE_HAP_ERR_BAD_ID ? "BAD_ID" :
+		    rc == KLEE_HAP_ERR_UNQUALIFIED ? "UNQUALIFIED" : "ERR",
+		    klee_hap_global_bus.last_io,
+		    klee_hap_global_bus.last_ctrl,
+		    klee_hap_global_bus.last_slave,
+		    klee_hap_global_bus.last_clkdiv,
+		    klee_hap_global_bus.last_start,
+		    klee_hap_global_bus.last_stat);
+		if (rst_applied) {
+			/* Roll back gpio22(rst) to its original state on probe failure. */
+			*(volatile uint32_t *)(gpio + (orig_out ? KLEE_HAP_GPIO_DO0_SET :
+			    KLEE_HAP_GPIO_DO0_CLR)) = rst_bit;
+			if (orig_dir == 0u) {
+				*(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DIR_BASE +
+				    KLEE_HAP_GPIO_REG_CLR) = rst_bit;
+			}
+			if (orig_mode != 0u) {
+				*(volatile uint32_t *)(gpio + mode2_off + KLEE_HAP_GPIO_REG_CLR) =
+				    0xfu << mode_shift;
+				*(volatile uint32_t *)(gpio + mode2_off + KLEE_HAP_GPIO_REG_SET) =
+				    orig_mode << mode_shift;
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+			darwin_say("klee-haptic: gpio22(rst) rollback (probe rc=%d): "
+			    "mode=%u dir=%u out=%u in=%u\n",
+			    rc,
+			    (*(volatile uint32_t *)(gpio + mode2_off) >> mode_shift) & 0xfu,
+			    (*(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DIR_BASE) >>
+			        KLEE_HAP_RESET_GPIO_PIN) & 1u,
+			    (*(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DO_BASE) >>
+			        KLEE_HAP_RESET_GPIO_PIN) & 1u,
+			    (*(volatile uint32_t *)(gpio + KLEE_HAP_GPIO_DI_BASE) >>
+			        KLEE_HAP_RESET_GPIO_PIN) & 1u);
+		}
+	}
+	darwin_say("klee-haptic: probe rc=%d id=0x%02x id0=%#x efcfg6=%#x sysst=%#x sysst2=%#x "
 	    "glbrd5=%#x qual=%d fault=%d\n",
 	    rc, info.chip_id, info.id0, info.efcfg6, info.sysst, info.sysst2,
 	    info.glbrd5, info.qualified ? 1 : 0, info.fault_active ? 1 : 0);
+	/* Keep klee_haptic=1 strictly read-only on AW86927 I2C registers even when klee_haptic_rst=1. */
 	if (level == 1u || rc != KLEE_HAP_OK || !info.is_aw86927) {
 		return;
 	}
 
+	uint64_t t_init = now_us();
+	uint32_t buzz = 0u, vbat_mv = 0u;
+
 	rc = klee_hap_init(&klee_hap_global);
 	if (rc != KLEE_HAP_OK) {
-		darwin_say("klee-haptic: init failed rc=%d\n", rc);
+		darwin_say("klee-haptic: init failed rc=%d dt=%lluus\n",
+		    rc, (unsigned long long)(now_us() - t_init));
 		return;
 	}
 	klee_hap_active = true;
-	darwin_say("klee-haptic: AW86927 initialized (bst_vol=%#x drv1=%#x drv2=%#x d2s=%u)\n",
+	(void)klee_hap_read_vbat_mv(&klee_hap_global, &vbat_mv);
+	darwin_say("klee-haptic: AW86927 initialized (bst_vol=%#x drv1=%#x drv2=%#x d2s=%u "
+	    "vbat=%umV dt=%lluus)\n",
 	    klee_hap_global.params.bst_vol_default, klee_hap_global.params.cont_drv1_lvl,
-	    klee_hap_global.params.cont_drv2_lvl, klee_hap_global.params.d2s_gain);
+	    klee_hap_global.params.cont_drv2_lvl, klee_hap_global.params.d2s_gain,
+	    vbat_mv, (unsigned long long)(now_us() - t_init));
+
+	/* Optional single bounded buzz check (klee_haptic_buzz=1, default 0) */
+	if (PE_parse_boot_argn("klee_haptic_buzz", &buzz, sizeof(buzz)) && buzz == 1u) {
+		uint64_t t_buzz = now_us();
+		int brc = klee_hap_play_cont(&klee_hap_global, 0x50u, 40u);
+		darwin_say("klee-haptic: boot buzz rc=%d gain=0x50 dur=40ms dt=%lluus\n",
+		    brc, (unsigned long long)(now_us() - t_buzz));
+		if (brc != KLEE_HAP_OK) {
+			(void)klee_hap_stop(&klee_hap_global);
+		}
+	}
 }
 
 static inline void

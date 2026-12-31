@@ -34,6 +34,7 @@
 #define MT6899_GNSS_IMPLEMENTATION
 #include "mt6899_wireless_addrs.h"
 #include "mt6899_connsys_probe.h"
+#include "mt6899_pmic.h"
 #include "mt6899_connsys.h"
 #include "mt6899_wifi_soc7.h"
 #include "mt6899_bt.h"
@@ -73,6 +74,7 @@ darwin_mt6899_drivers_init(void)
 
 	/* CONNSYS foundation followed by dependent wireless subsystems */
 	darwin_mt6899_connsys_probe();                    /* connsys_probe=0|1|2 (RO) */
+	darwin_mt6899_pmic_probe();                       /* klee_pmic=0|1 (RO, MT6363 rails) */
 	(void)klee_connsys_init(NULL);                    /* klee_connsys=0..3 */
 	(void)klee_wifi_soc7_init(NULL);                  /* klee_wifi=0..3 (gated on connsys) */
 	(void)klee_bt_init();                             /* klee_bt=0..4 */

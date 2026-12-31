@@ -84,6 +84,23 @@
 #define KLEE_MT6375_I2C_APDMA_SIZE      0x80u
 #define KLEE_MT6375_SLAVE_ADDR          KLEE_MT6375_I2C_ADDR    /* 0x34u (7-bit, bank 0x01) */
 
+/*
+ * TI BQ28Z610 fuel gauge (bq28z610.h:119-135, bq28z610.c:149,750-1058).
+ * Strictly READ-ONLY SMBus word reads (little-endian: data[0] = LSB, data[1] = MSB).
+ * NOTE: i2c1 PA 0x11d01000 is the candidate from hakios-klee/docs/device-proc-iomem-full.txt:79,163
+ * (APDMA 0x11300280..0x113002ff immediately following i2c0@11d00000); verify live DT alias!
+ */
+#define KLEE_BQ28Z610_I2C_PHYS          0x11d01000ULL
+#define KLEE_BQ28Z610_I2C_SIZE          0x1000u
+#define KLEE_BQ28Z610_SLAVE_ADDR        0x55u           /* 1-0055 */
+
+#define KLEE_BQ28Z610_REG_TEMP          0x06u           /* 0.1 K (bq28z610.c:812: tbat - 2730) */
+#define KLEE_BQ28Z610_REG_VOLT          0x08u           /* mV, uint16 LE */
+#define KLEE_BQ28Z610_REG_CURR          0x0cu           /* mA, int16 LE (+charging/-discharging) */
+#define KLEE_BQ28Z610_REG_RM            0x10u           /* RemainingCap, mAh, uint16 LE */
+#define KLEE_BQ28Z610_REG_FCC           0x12u           /* FullChargeCap, mAh, uint16 LE */
+#define KLEE_BQ28Z610_REG_SOC           0x2cu           /* Relative SOC %, uint16 LE */
+
 #define KLEE_MT6375_DESIGN_UAH          ((int32_t)KLEE_BATT_DESIGN_UAH) /* 7540000 uAh = 7540 mAh */
 #define KLEE_MT6375_CV_MV               4510                    /* P10_7540mah_100w */
 
@@ -596,17 +613,126 @@ klee_mt6375_sample_to_darwin(const struct klee_mt6375_sample *s,
 	out->usb_voltage_uv = s->vbus_mv > 0 ? s->vbus_mv * 1000 : 0;
 }
 
+/* Snapshot of read-only TI BQ28Z610 fuel-gauge telemetry. */
+struct klee_bq28z610_sample {
+	bool valid;
+	int32_t voltage_mv;
+	int32_t current_ma;         /* > 0 charging, < 0 discharging (raw TI SBS) */
+	int32_t soc_percent;
+	int32_t rm_mah;
+	int32_t fcc_mah;
+	int32_t temp_c_hundredths;  /* 0.01 C */
+};
+
+static inline uint16_t
+klee_bq28z610_le16(const uint8_t b[2])
+{
+	return (uint16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));
+}
+
+/* Matches bq28z610.c:812 (tbat - 2730 in 0.1 C units), scaled to 0.01 C. */
+static inline int32_t
+klee_bq28z610_temp_c_hundredths(uint16_t raw_deci_k)
+{
+	return ((int32_t)raw_deci_k - 2730) * 10;
+}
+
+static inline bool
+klee_bq28z610_sample_valid(const struct klee_bq28z610_sample *g)
+{
+	return g != NULL &&
+	    g->voltage_mv >= 2500 && g->voltage_mv <= 5000 &&
+	    g->soc_percent >= 0 && g->soc_percent <= 100 &&
+	    g->temp_c_hundredths >= -2000 && g->temp_c_hundredths <= 8000;
+}
+
+static inline int
+klee_bq28z610_read_word(const struct klee_i2c_bus *bus, uint8_t reg, uint16_t *out)
+{
+	uint8_t tx = reg;
+	uint8_t rx[2];
+	int rc = klee_i2c_wrrd_polled(bus, KLEE_BQ28Z610_SLAVE_ADDR, &tx, 1u, rx, 2u);
+
+	if (rc == 0) {
+		*out = klee_bq28z610_le16(rx);
+	}
+	return rc;
+}
+
+/* Strictly read-only BQ28Z610 telemetry read (zero writes to slave 0x55). */
+static inline int
+klee_bq28z610_read_sample(const struct klee_i2c_bus *bus, struct klee_bq28z610_sample *out)
+{
+	uint16_t temp_raw = 0, volt_raw = 0, curr_raw = 0;
+	uint16_t rm_raw = 0, fcc_raw = 0, soc_raw = 0;
+	int rc;
+
+	memset(out, 0, sizeof(*out));
+	if ((rc = klee_bq28z610_read_word(bus, KLEE_BQ28Z610_REG_VOLT, &volt_raw)) != 0 ||
+	    (rc = klee_bq28z610_read_word(bus, KLEE_BQ28Z610_REG_TEMP, &temp_raw)) != 0 ||
+	    (rc = klee_bq28z610_read_word(bus, KLEE_BQ28Z610_REG_CURR, &curr_raw)) != 0 ||
+	    (rc = klee_bq28z610_read_word(bus, KLEE_BQ28Z610_REG_SOC, &soc_raw)) != 0 ||
+	    (rc = klee_bq28z610_read_word(bus, KLEE_BQ28Z610_REG_RM, &rm_raw)) != 0 ||
+	    (rc = klee_bq28z610_read_word(bus, KLEE_BQ28Z610_REG_FCC, &fcc_raw)) != 0) {
+		return rc;
+	}
+
+	out->voltage_mv = (int32_t)volt_raw;
+	out->temp_c_hundredths = klee_bq28z610_temp_c_hundredths(temp_raw);
+	/* bq28z610.c:996 negates raw for Linux; Darwin expects >0 charging, <0 discharging. */
+	out->current_ma = (int32_t)(int16_t)curr_raw;
+	out->soc_percent = (int32_t)soc_raw;
+	out->rm_mah = (int32_t)rm_raw;
+	out->fcc_mah = (int32_t)fcc_raw;
+	out->valid = klee_bq28z610_sample_valid(out);
+	return out->valid ? 0 : -ERANGE;
+}
+
+static inline void
+klee_bq28z610_sample_to_darwin(const struct klee_bq28z610_sample *g,
+    const struct klee_mt6375_sample *chg, struct darwin_battery_state *out)
+{
+	int32_t full_uah = (g->fcc_mah > 0 && g->fcc_mah <= 15000) ?
+	    (g->fcc_mah * 1000) : KLEE_MT6375_DESIGN_UAH;
+	int32_t chg_uah = (g->rm_mah >= 0 && g->rm_mah <= 15000) ?
+	    (g->rm_mah * 1000) :
+	    (int32_t)(((int64_t)full_uah * g->soc_percent) / 100);
+
+	memset(out, 0, sizeof(*out));
+	out->percent_hundredths = g->soc_percent * 100;
+	out->voltage_uv = g->voltage_mv * 1000;
+	out->current_ua = g->current_ma * 1000;
+	out->temperature_hundredths = g->temp_c_hundredths;
+	out->present = 1;
+	out->design_uah = KLEE_MT6375_DESIGN_UAH;
+	out->full_uah = full_uah;
+	out->charge_uah = chg_uah;
+	if (chg != NULL && chg->have_chg) {
+		out->external = chg->external ? 1 : 0;
+		out->status = klee_mt6375_ic_stat_to_psy_status(chg->chg_stat, chg->external);
+		out->usb_type = klee_mt6375_port_stat_to_usb_type(chg->bc12_stat);
+	} else {
+		out->external = g->current_ma > 0 ? 1 : 0;
+		out->status = g->current_ma > 0 ? KLEE_PSY_STATUS_CHARGING :
+		    (g->soc_percent >= 100 ? KLEE_PSY_STATUS_FULL : KLEE_PSY_STATUS_DISCHARGING);
+		out->usb_type = KLEE_PSY_USB_TYPE_UNKNOWN;
+	}
+}
+
 /*
- * Strictly read-only MT6899 MT6375 probe & optional single report.
- * Gated by boot-arg `klee_batt=1` (default 0). Zero writes to MT6375!
+ * Strictly read-only MT6899 MT6375 + BQ28Z610 probe & conditional single report.
+ * Gated by boot-arg `klee_batt=1` (default 0). Zero writes to MT6375 or BQ28Z610!
  */
 static inline void
 darwin_mt6899_mt6375_battery_probe(void)
 {
 	uint32_t level = 0;
-	struct klee_i2c_bus bus;
+	struct klee_i2c_bus bus, fg_bus;
 	struct klee_mt6375_sample s;
+	struct klee_bq28z610_sample fg;
 	uint8_t buf[2];
+	uint8_t adc_cfg1 = 0;
+	uint16_t vbat_raw = 0;
 
 	if (darwin_board()->soc == NULL || strcmp(darwin_board()->soc, "mt6899") != 0) {
 		return;
@@ -616,7 +742,9 @@ darwin_mt6899_mt6375_battery_probe(void)
 	}
 
 	memset(&bus, 0, sizeof(bus));
+	memset(&fg_bus, 0, sizeof(fg_bus));
 	memset(&s, 0, sizeof(s));
+	memset(&fg, 0, sizeof(fg));
 	s.present = true;
 	s.vbat_mv = -1;
 	s.vbus_mv = -1;
@@ -633,7 +761,7 @@ darwin_mt6899_mt6375_battery_probe(void)
 		return;
 	}
 
-	uint32_t timing;
+	uint32_t timing, io_cfg;
 
 	/* Validate TIMING first before touching the other 5 I2C registers. */
 	timing = klee_i2c_rd32(&bus, KLEE_I2C_OFF_TIMING);
@@ -643,10 +771,11 @@ darwin_mt6899_mt6375_battery_probe(void)
 		return;
 	}
 
+	io_cfg = klee_i2c_rd32(&bus, KLEE_I2C_OFF_IO_CONFIG);
 	darwin_say("klee-batt: i2c@%#llx TIMING=%#x CTRL=%#x IO=%#x FIFO=%#x STAT=%#x DBG=%#x\n",
 	    KLEE_MT6375_I2C_BASE_PHYS, timing,
 	    klee_i2c_rd32(&bus, KLEE_I2C_OFF_CONTROL),
-	    klee_i2c_rd32(&bus, KLEE_I2C_OFF_IO_CONFIG),
+	    io_cfg,
 	    klee_i2c_rd32(&bus, KLEE_I2C_OFF_FIFO_STAT),
 	    klee_i2c_rd32(&bus, KLEE_I2C_OFF_INTR_STAT),
 	    klee_i2c_rd32(&bus, KLEE_I2C_OFF_DEBUGSTAT));
@@ -666,33 +795,72 @@ darwin_mt6899_mt6375_battery_probe(void)
 	    KLEE_MT6375_REG_CHG_STAT0, false, &s.chg_stat0, 1) == 0) {
 		s.have_chg = true;
 		s.external = (s.chg_stat0 & 0x01u) != 0;
+		(void)klee_mt6375_read_regs(&bus, KLEE_MT6375_SLAVE_ADDR,
+		    KLEE_MT6375_REG_ADC_CONFG1, false, &adc_cfg1, 1);
 		if (klee_mt6375_read_stable(&bus, KLEE_MT6375_SLAVE_ADDR,
 		    KLEE_MT6375_REG_VBAT_MON_RPT, false, buf, 2) == 0) {
-			uint16_t raw = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
-			int32_t mv = klee_mt6375_vbat_mon_to_mv(raw);
+			vbat_raw = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
+			int32_t mv = klee_mt6375_vbat_mon_to_mv(vbat_raw);
 			if (mv >= 2500 && mv <= 5000) {
 				s.vbat_mv = mv;
 			}
 		}
-		darwin_say("klee-batt: mt6375@%#x top1=%#x cv=%dmV ichg_raw=%#x stat=%u bc12=%u "
-		    "stat0=%#x ext=%d vbat_mon=%dmV\n",
+		darwin_say("klee-batt: mt6375@%#x top1=%#x cv=%dmV ichg_raw=%#x chg_stat=%u bc12=%u "
+		    "stat0=%#x ext=%d io_cfg=%#x adc_cfg1=%#x vbat_raw=%#x vbat_mon=%dmV\n",
 		    KLEE_MT6375_SLAVE_ADDR, s.chg_top1, klee_mt6375_cv_reg_to_mv(s.chg_vchg),
 		    s.chg_ichg, s.chg_stat & 0x0fu, s.bc12_stat & 0x0fu,
-		    s.chg_stat0, s.external ? 1 : 0, s.vbat_mv);
+		    s.chg_stat0, s.external ? 1 : 0, io_cfg, adc_cfg1, vbat_raw, s.vbat_mv);
 	} else {
 		darwin_say("klee-batt: mt6375@%#x bank-1 read failed (check ch_offset/slave_addr_v1/framing)\n",
 		    KLEE_MT6375_SLAVE_ADDR);
 	}
 
 	/*
-	 * klee_batt=1 is strictly LOG-ONLY: do NOT call darwin_battery_report() here.
-	 * Verified Phase 4 live DT/sysfs shows the real fuel gauge is TI bq28z610 on i2c1
-	 * (1-0055), while MT6375 is on i2c5 (5-0034). Reporting stale VBAT_MON_RPT with
-	 * ibat_ua=0, -273 C, and battery_core.h's 4.4 V OCV curve would feed Darwin bogus state.
+	 * Strictly read-only TI BQ28Z610 (0x55) probe on candidate i2c1@0x11d01000.
+	 * Calls darwin_battery_report() ONLY if all readings pass sanity bounds
+	 * (vbat 2500..5000 mV, soc 0..100%, temp -20..80 C).
 	 */
-	if (s.have_chg) {
-		darwin_say("klee-batt: log-only probe complete (bq28z610@1-0055 gauge driver pending; "
-		    "not calling darwin_battery_report)\n");
+	fg_bus.base = ml_io_map((vm_offset_t)KLEE_BQ28Z610_I2C_PHYS,
+	    (vm_size_t)KLEE_BQ28Z610_I2C_SIZE);
+	fg_bus.ch_offset = 0;
+	fg_bus.slave_addr_v1 = true;
+
+	if (fg_bus.base == 0) {
+		darwin_say("klee-batt: failed to map fg i2c@%#llx\n", KLEE_BQ28Z610_I2C_PHYS);
+		return;
+	}
+	timing = klee_i2c_rd32(&fg_bus, KLEE_I2C_OFF_TIMING);
+	if (timing == 0u || timing == 0xffffffffu) {
+		darwin_say("klee-batt: fg i2c@%#llx TIMING=%#x (not ready); log-only fallback\n",
+		    KLEE_BQ28Z610_I2C_PHYS, timing);
+		return;
+	}
+	darwin_say("klee-batt: fg i2c@%#llx TIMING=%#x CTRL=%#x IO=%#x FIFO=%#x STAT=%#x DBG=%#x\n",
+	    KLEE_BQ28Z610_I2C_PHYS, timing,
+	    klee_i2c_rd32(&fg_bus, KLEE_I2C_OFF_CONTROL),
+	    klee_i2c_rd32(&fg_bus, KLEE_I2C_OFF_IO_CONFIG),
+	    klee_i2c_rd32(&fg_bus, KLEE_I2C_OFF_FIFO_STAT),
+	    klee_i2c_rd32(&fg_bus, KLEE_I2C_OFF_INTR_STAT),
+	    klee_i2c_rd32(&fg_bus, KLEE_I2C_OFF_DEBUGSTAT));
+
+	{
+		int rc = klee_bq28z610_read_sample(&fg_bus, &fg);
+		darwin_say("klee-batt: bq28z610@%#x rc=%d valid=%d vbat=%dmV curr=%dmA "
+		    "soc=%d%% rm=%dmAh fcc=%dmAh temp=%d.%02dC\n",
+		    KLEE_BQ28Z610_SLAVE_ADDR, rc, fg.valid ? 1 : 0,
+		    fg.voltage_mv, fg.current_ma, fg.soc_percent,
+		    fg.rm_mah, fg.fcc_mah,
+		    fg.temp_c_hundredths / 100,
+		    (fg.temp_c_hundredths < 0 ? -fg.temp_c_hundredths : fg.temp_c_hundredths) % 100);
+		if (rc == 0 && fg.valid) {
+			struct darwin_battery_state ds;
+			klee_bq28z610_sample_to_darwin(&fg, &s, &ds);
+			darwin_battery_report(&ds);
+			darwin_say("klee-batt: reported live bq28z610 telemetry to darwin_battery_report\n");
+		} else {
+			darwin_say("klee-batt: bq28z610 unavailable/invalid; log-only fallback "
+			    "(not calling darwin_battery_report)\n");
+		}
 	}
 }
 
